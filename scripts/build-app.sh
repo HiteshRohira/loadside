@@ -11,8 +11,14 @@ echo "==> Building Rust daemon + CLI (release)"
 cargo build --release -p loadsided -p loadside-cli
 
 echo "==> Building SwiftUI app (release)"
-swift build -c release --package-path app
-SWIFT_BIN="$(swift build -c release --package-path app --show-bin-path)/Loadside"
+# SwiftPM's SwiftBuild backend stamps LC_BUILD_VERSION's sdk field with the
+# deployment target (14.0) instead of the installed macOS SDK, which forces
+# macOS 26+ into compatibility mode and breaks MenuBarExtra resizing and
+# Liquid Glass chrome. Pass the active SDK version explicitly to the linker.
+SDK_VERSION="$(xcrun --show-sdk-version)"
+SWIFT_FLAGS=(-c release --package-path app -Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker "$SDK_VERSION")
+swift build "${SWIFT_FLAGS[@]}"
+SWIFT_BIN="$(swift build "${SWIFT_FLAGS[@]}" --show-bin-path)/Loadside"
 
 echo "==> Assembling $APP"
 rm -rf "$APP"

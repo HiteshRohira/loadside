@@ -95,9 +95,10 @@ struct MenuBarView: View {
                 Divider().padding(.vertical, 4)
                 MenuButton("Quit Loadside", icon: "power") { NSApp.terminate(nil) }
             }
-            .padding(6)
+            .padding(8)
         }
-        .frame(width: 320)
+        .frame(width: 340)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private var header: some View {
@@ -191,11 +192,16 @@ private struct MenuButton: View {
 
     var body: some View {
         Button(action: action) {
-            Label(title, systemImage: icon)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 6).padding(.vertical, 4)
-                .background(hover ? Color.accentColor.opacity(0.18) : .clear, in: RoundedRectangle(cornerRadius: 5))
-                .contentShape(Rectangle())
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .frame(width: 16, alignment: .center)
+                    .foregroundStyle(hover ? .primary : .secondary)
+                Text(title)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 8).padding(.vertical, 5)
+            .background(hover ? Color.accentColor.opacity(0.18) : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }

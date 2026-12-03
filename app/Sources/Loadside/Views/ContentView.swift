@@ -439,6 +439,7 @@ struct AppCard: View {
                 status(expiry)
                     .frame(minHeight: 38, alignment: .top)
             }
+            .frame(maxHeight: .infinity, alignment: .top)
             .surface(cornerRadius: 20, padding: 16)
             .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Color.accentColor.opacity(hover ? 0.35 : 0)))
             .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
@@ -552,7 +553,7 @@ struct AddAppCard: View {
                     }
                 }
                 .padding(.bottom, emphasized ? 22 : 0)
-                .frame(maxWidth: .infinity, minHeight: 170)
+                .frame(maxWidth: .infinity, minHeight: 170, maxHeight: .infinity)
                 .background(
                     RoundedRectangle(cornerRadius: 20, style: .continuous)
                         .strokeBorder(Color.primary.opacity(hover ? 0.25 : 0.12), style: StrokeStyle(lineWidth: 1.5, dash: [6, 5]))
