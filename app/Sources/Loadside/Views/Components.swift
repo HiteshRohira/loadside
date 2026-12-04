@@ -130,9 +130,11 @@ struct ExpiryBadge: View {
         let e = Expiry.of(expiresAt: expiresAt)
         Text(e.text)
             .font(.caption.weight(.medium))
+            .lineLimit(1)
             .padding(.horizontal, 7).padding(.vertical, 2)
             .background(e.color.opacity(0.15), in: Capsule())
             .foregroundStyle(e.color == .yellow ? Color.orange : e.color)
+            .fixedSize()
     }
 }
 
@@ -147,11 +149,17 @@ struct StatusDot: View {
 struct Tag: View {
     let text: String
     var color: Color = .secondary
+    var maxWidth: CGFloat? = nil
     var body: some View {
-        Text(text).font(.caption2.weight(.medium))
+        Text(text)
+            .font(.caption2.weight(.medium))
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .frame(maxWidth: maxWidth)
             .padding(.horizontal, 6).padding(.vertical, 2)
             .background(color.opacity(0.15), in: Capsule())
             .foregroundStyle(color)
+            .fixedSize(horizontal: maxWidth == nil, vertical: true)
     }
 }
 

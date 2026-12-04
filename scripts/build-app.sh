@@ -10,15 +10,13 @@ APP="$ROOT/dist/Loadside.app"
 echo "==> Building Rust daemon + CLI (release)"
 cargo build --release -p loadsided -p loadside-cli
 
+source "$ROOT/scripts/swift-flags.sh"
+
 echo "==> Building SwiftUI app (release)"
-# SwiftPM's SwiftBuild backend stamps LC_BUILD_VERSION's sdk field with the
-# deployment target (14.0) instead of the installed macOS SDK, which forces
-# macOS 26+ into compatibility mode and breaks MenuBarExtra resizing and
-# Liquid Glass chrome. Pass the active SDK version explicitly to the linker.
-SDK_VERSION="$(xcrun --show-sdk-version)"
-SWIFT_FLAGS=(-c release --package-path app -Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker "$SDK_VERSION")
+SWIFT_FLAGS=(-c release --package-path app "${SWIFT_LINKER_FLAGS[@]}")
 swift build "${SWIFT_FLAGS[@]}"
 SWIFT_BIN="$(swift build "${SWIFT_FLAGS[@]}" --show-bin-path)/Loadside"
+verify_swift_binary "$SWIFT_BIN"
 
 echo "==> Assembling $APP"
 rm -rf "$APP"
@@ -46,7 +44,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$VERSION</string>
     <key>CFBundleVersion</key><string>$VERSION</string>
-    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>LSMinimumSystemVersion</key><string>$MIN_MACOS</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key><true/>

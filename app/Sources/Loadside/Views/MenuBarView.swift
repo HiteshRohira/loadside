@@ -30,7 +30,7 @@ struct MenuBarView: View {
                     if store.devices.isEmpty {
                         Text("No iPhone or iPad connected").font(.callout).foregroundStyle(.secondary)
                     }
-                    ForEach(store.devices) { d in
+                    ForEach(store.devices.prefix(4)) { d in
                         HStack(spacing: 8) {
                             Image(systemName: d.connectionIcon).frame(width: 16).foregroundStyle(.secondary)
                             Text(d.name).lineLimit(1)
@@ -38,6 +38,10 @@ struct MenuBarView: View {
                             Text(d.problem == nil ? d.connectionLabel : "Needs attention")
                                 .font(.caption).foregroundStyle(d.problem == nil ? Color.secondary : Color.orange)
                         }
+                    }
+                    if store.devices.count > 4 {
+                        Button("and \(store.devices.count - 4) more…") { open("devices") }
+                            .buttonStyle(.link).font(.caption)
                     }
                 }
                 Divider()
@@ -59,17 +63,19 @@ struct MenuBarView: View {
                                 // deliberate choice made in the app's details.
                                 Text("Deleted").font(.caption).foregroundStyle(.secondary)
                             } else {
-                                if let rel = app.github?.availableRelease {
+                                let urgent = (app.expiresAt ?? .max) < Int(Date().timeIntervalSince1970) + 24 * 3600
+                                if let rel = app.github?.availableRelease, !urgent {
                                     Button {
                                         Task { await store.updateRelease(app) }
                                     } label: {
-                                        Tag(text: rel.tag, color: .accentColor)
+                                        Tag(text: rel.tag, color: .accentColor, maxWidth: 96)
                                     }
                                     .buttonStyle(.plain)
-                                    .help(store.devices.contains { $0.udid == app.deviceUdid } ? "Update \(app.name) to \(rel.tag)" : "Connect \(app.deviceName) first")
+                                    .help(store.devices.contains { $0.udid == app.deviceUdid } ? "Update \(app.name) to \(rel.tag) (\(Expiry.of(app).text))" : "Connect \(app.deviceName) first")
                                     .disabled(store.activeJobs.contains { $0.appId == app.id } || !store.devices.contains { $0.udid == app.deviceUdid })
+                                } else {
+                                    ExpiryBadge(expiresAt: app.expiresAt)
                                 }
-                                ExpiryBadge(expiresAt: app.expiresAt)
                                 Button { Task { await store.refresh(app) } } label: {
                                     Image(systemName: "arrow.clockwise")
                                 }
@@ -98,7 +104,6 @@ struct MenuBarView: View {
             .padding(8)
         }
         .frame(width: 340)
-        .fixedSize(horizontal: false, vertical: true)
     }
 
     private var header: some View {
@@ -117,12 +122,16 @@ struct MenuBarView: View {
     @ViewBuilder private var jobsSection: some View {
         if !store.activeJobs.isEmpty {
             section("Working") {
-                ForEach(store.activeJobs) { job in
+                ForEach(store.activeJobs.prefix(3)) { job in
                     VStack(alignment: .leading, spacing: 3) {
                         Text(job.title).font(.callout).lineLimit(1)
                         ProgressView(value: job.status == .queued ? 0 : job.progress).controlSize(.small)
                         Text(job.stage).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                     }
+                }
+                if store.activeJobs.count > 3 {
+                    Button("and \(store.activeJobs.count - 3) more…") { open(nil) }
+                        .buttonStyle(.link).font(.caption)
                 }
             }
             Divider()
@@ -196,6 +205,7 @@ private struct MenuButton: View {
                 Image(systemName: icon)
                     .frame(width: 16, alignment: .center)
                     .foregroundStyle(hover ? .primary : .secondary)
+                    .accessibilityHidden(true)
                 Text(title)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
