@@ -168,6 +168,11 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
 
         info!("App IDs configured");
 
+        // Loadside patch: special apps get ALTAppGroups instead; leave them be.
+        if special.is_none() {
+            app.rewrite_app_group_references(&group_identifier);
+        }
+
         app.apply_special_app_behavior(
             &special,
             &group_identifier,
