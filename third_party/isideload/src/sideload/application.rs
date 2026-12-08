@@ -265,6 +265,50 @@ impl Application {
         Ok(app_ids)
     }
 
+    /// Loadside patch: point hard-coded app group IDs in Info.plist files at
+    /// the group this team actually provisioned.
+    ///
+    /// The signed app only gets `group_identifier` (Apple won't hand a free
+    /// or different team the developer's original group), but apps often
+    /// name their group in Info.plist (expo-widgets'
+    /// `ExpoWidgetsAppGroupIdentifier`, for example) and pass it to
+    /// `UserDefaults(suiteName:)` or `containerURL(...)`. With the original
+    /// name the app and its extensions each get a private store, so widgets
+    /// and Live Activities never see the app's data. Any other group can't
+    /// work under this signature anyway, so every `group.` string value is
+    /// rewritten. Returns how many values changed.
+    pub fn rewrite_app_group_references(&mut self, group_identifier: &str) -> usize {
+        fn rewrite(value: &mut plist::Value, group: &str) -> usize {
+            match value {
+                plist::Value::String(s) if s.starts_with("group.") && s != group => {
+                    *s = group.to_string();
+                    1
+                }
+                plist::Value::Array(items) => items.iter_mut().map(|v| rewrite(v, group)).sum(),
+                plist::Value::Dictionary(dict) => {
+                    dict.iter_mut().map(|(_, v)| rewrite(v, group)).sum()
+                }
+                _ => 0,
+            }
+        }
+        fn rewrite_bundle(bundle: &mut Bundle, group: &str) -> usize {
+            bundle
+                .app_info
+                .iter_mut()
+                .map(|(_, v)| rewrite(v, group))
+                .sum()
+        }
+
+        let mut changed = rewrite_bundle(&mut self.bundle, group_identifier);
+        for ext in self.bundle.app_extensions_mut() {
+            changed += rewrite_bundle(ext, group_identifier);
+        }
+        if changed > 0 {
+            info!("Pointed {} app group reference(s) at {}", changed, group_identifier);
+        }
+        changed
+    }
+
     pub async fn apply_special_app_behavior(
         &mut self,
         special: &Option<SpecialApp>,

@@ -14,5 +14,11 @@ in the workspace Cargo.toml. Changes, all marked "Loadside patch":
   that Apple still lists is no longer reused; a fresh one is requested.
 - `src/sideload/bundle.rs`: the .dylib search no longer follows symlinks
   (a link to a parent folder made it recurse without end).
+- `src/sideload/application.rs`, `src/sideload/sideloader.rs`: `group.*`
+  string values in the app's and extensions' Info.plist files are rewritten
+  to the app group this team provisioned (`group.<bundle id>.<team>`), so
+  apps that name their group in Info.plist (e.g. expo-widgets' widgets and
+  Live Activities) share data with their extensions. Skipped for the special
+  apps that get `ALTAppGroups`.
 
 Drop this copy once upstream has equivalent fixes.
