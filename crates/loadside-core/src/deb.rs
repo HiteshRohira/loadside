@@ -66,7 +66,8 @@ pub fn extract(deb: &Path, dest: &Path) -> Result<DebContents> {
     for entry in archive.entries()? {
         let mut entry = entry?;
         count += 1;
-        total += entry.header().size().unwrap_or(0);
+        // Saturating: crafted size headers must not wrap past the cap.
+        total = total.saturating_add(entry.header().size().unwrap_or(0));
         if count > MAX_TAR_ENTRIES || total > MAX_UNPACKED_BYTES {
             bail!("{} expands to too much data", deb.display());
         }

@@ -347,6 +347,9 @@ impl Engine {
             for a in st.apps.iter_mut() {
                 if a.last_error.as_ref().is_some_and(|e| matches!(e.code.as_str(), "needs_login" | "needs_2fa" | "keychain")) {
                     a.last_attempt_at = None;
+                    if let Some(g) = a.github.as_mut() {
+                        g.last_update_attempt_at = None;
+                    }
                 }
             }
         }
@@ -362,7 +365,10 @@ impl Engine {
 
     pub async fn logout(&self) -> Result<Value, Failure> {
         crate::checklist::forget_password_cache();
-        *self.session.lock().await = None;
+        // Held until the account and its password are gone, so a sign-in or
+        // automatic renewal can't complete in between and then be erased.
+        let mut guard = self.session.lock().await;
+        *guard = None;
         self.logged_in.store(false, Ordering::SeqCst);
         let email = self.state.lock().unwrap().account.take().map(|a| a.email);
         // Delete the password first and regardless of the state write: a
@@ -376,6 +382,7 @@ impl Engine {
             None => Ok(()),
         };
         let persisted = self.persist();
+        drop(guard);
         self.emit_account(false);
         if let Err(e) = keychain {
             return Err(f("keychain", "Signed out, but the saved password couldn't be removed from the Keychain.")
@@ -399,22 +406,28 @@ impl Engine {
             f("needs_login", "You're not signed in.").with_hint("Sign in with your Apple ID in Account.")
         })?;
         if self.needs_interactive_login.load(Ordering::SeqCst) && (!allow_prompt || !self.prompts.has_interactive_client()) {
-            return Err(f("needs_2fa", "Sign in again from the Loadside app.")
-                .with_hint("Apple asked for verification during an automatic sign-in. Loadside won't retry on its own (each try can send a code to your devices)."));
+            return Err(f("needs_2fa", "Sign in again from the Loadside app (or `loadside login`).")
+                .with_hint("An automatic sign-in couldn't finish: Apple asked for verification, or no password is saved. Loadside won't retry on its own (each try can send a code to your devices)."));
         }
         let em = account.email.clone();
-        let password = tokio::task::spawn_blocking(move || secrets::password(&em))
+        let saved = tokio::task::spawn_blocking(move || secrets::password(&em))
             .await
             .map_err(|e| f("internal", &e.to_string()))?
             .map_err(|e| {
                 f("keychain", "Couldn't read the saved password from the Keychain.").with_hint(format!(
                     "If macOS asked whether loadsided may use it, choose Always Allow. ({e:#})"
                 ))
-            })?
-            .ok_or_else(|| {
-                f("needs_login", "Your Apple ID session expired and no saved password was found.")
-                    .with_hint("Sign in again in Account (tick \"Remember password\" to enable unattended refresh).")
             })?;
+        let Some(password) = saved else {
+            // Signed in without "Remember password": nothing unattended can
+            // fix this, so stop scheduled work from retrying every few
+            // minutes until the user signs in again (login clears this).
+            if !allow_prompt && !self.needs_interactive_login.swap(true, Ordering::SeqCst) {
+                self.notify("Sign in to Loadside again", "Your Apple ID session expired and no password is saved, so apps can't be refreshed. Open Loadside to sign in.");
+            }
+            return Err(f("needs_login", "Your Apple ID session expired and no saved password was found.")
+                .with_hint("Sign in again in Account or with `loadside login` (tick \"Remember password\" / omit --no-remember to enable unattended refresh)."));
+        };
         info!("Session missing or stale; signing in again");
         let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         // Bounded (a 2FA prompt included) so a stuck sign-in can't hold the
@@ -1125,11 +1138,17 @@ impl Engine {
                         gh.installed_tag = None;
                         gh.installed_asset_name = None;
                     }
-                    if let Some(avail) = &gh.available_release {
-                        if !loadside_core::github::is_newer_release(None, None, outcome.version.as_deref(), avail) {
+                    if let Some(avail) = gh.available_release.clone()
+                        && !loadside_core::github::is_newer_release(None, None, outcome.version.as_deref(), &avail)
+                    {
+                        // The pending release is no longer an update. Only claim
+                        // it's what's installed if the versions actually match:
+                        // a newer local build must not inherit an older tag (a
+                        // later hotfix of that older line would then look newer).
+                        gh.available_release = None;
+                        if outcome.version.as_deref().is_some_and(|v| loadside_core::github::release_matches_version(&avail.tag, v)) {
                             gh.installed_release_id = Some(avail.release_id);
                             gh.installed_tag = Some(avail.tag.clone());
-                            gh.available_release = None;
                         }
                     }
                     Some(gh)
@@ -1164,6 +1183,7 @@ impl Engine {
         }
         self.persist().map_err(|fl| fl.with_hint("The app was installed, but Loadside couldn't record it, so it won't be refreshed automatically. Free some disk space and install it again."))?;
         self.emit_apps();
+        self.pin_repo_id_soon(&record_id);
         self.update_job(job_id, |j| j.app_id = Some(record_id.clone()));
         if background || !self.prompts.has_interactive_client() {
             let until = outcome.expires_at.map(|e| format!(" Valid until {}.", fmt_date(e))).unwrap_or_default();
@@ -1547,9 +1567,14 @@ impl Engine {
         self.state.lock().unwrap().apps.retain(|a| a.id != id);
         self.persist()?;
         if rec.source_path.starts_with(paths::library_dir()) {
-            let _ = std::fs::remove_file(&rec.source_path);
-            let _ = std::fs::remove_dir_all(&rec.source_path);
-            let _ = std::fs::remove_dir_all(paths::library_dir().join(format!("{id}-inject")));
+            // A library copy can be a whole .app folder: off the async workers.
+            let (src, inject) = (rec.source_path.clone(), paths::library_dir().join(format!("{id}-inject")));
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = std::fs::remove_file(&src);
+                let _ = std::fs::remove_dir_all(&src);
+                let _ = std::fs::remove_dir_all(&inject);
+            })
+            .await;
         }
         self.emit_apps();
         Ok(Value::Null)
@@ -1673,7 +1698,12 @@ impl Engine {
     /// devices (at most once per 25s) concurrently.
     pub async fn reconcile_devices(self: &Arc<Self>, force_describe: bool) -> Result<Vec<DeviceInfo>, Failure> {
         let _guard = self.reconcile_lock.lock().await;
-        let (mux_res, core_list) = tokio::join!(device::list_all(), loadside_core::coredevice::list());
+        // CoreDevice first: `devicectl list` takes seconds, usbmuxd ~1 ms. A
+        // usbmuxd snapshot taken before a slow devicectl call would overwrite
+        // devices that attached in the meantime (the registry is replaced
+        // with this snapshot below), so take it right before using it.
+        let core_list = loadside_core::coredevice::list().await;
+        let mux_res = device::list_all().await;
         let all = match mux_res {
             Ok(a) => a,
             Err(e) if !core_list.is_empty() => {
@@ -2029,8 +2059,10 @@ impl Engine {
             tokio::spawn(async move {
                 eng.check_updates_due().await;
             });
-            // A daemon can run for months: keep hand-off folders tidy too.
-            self.sweep_staging(Duration::from_secs(3 * 24 * 3600));
+            // A daemon can run for months: keep hand-off folders tidy too
+            // (on the blocking pool: it can delete whole unpacked apps).
+            let eng = self.clone();
+            tokio::task::spawn_blocking(move || eng.sweep_staging(Duration::from_secs(3 * 24 * 3600)));
         }
     }
 

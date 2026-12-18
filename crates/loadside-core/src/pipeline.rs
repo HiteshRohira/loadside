@@ -73,7 +73,19 @@ pub struct Outcome {
 struct WorkDir(PathBuf);
 impl Drop for WorkDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        // An unpacked app can be tens of thousands of files: delete it on the
+        // blocking pool instead of stalling an async worker thread.
+        let dir = std::mem::take(&mut self.0);
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) => {
+                h.spawn_blocking(move || {
+                    let _ = std::fs::remove_dir_all(&dir);
+                });
+            }
+            Err(_) => {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
     }
 }
 

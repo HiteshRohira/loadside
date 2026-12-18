@@ -443,7 +443,7 @@ async fn pick_device(c: &Client, wanted: Option<String>, usb_only: bool) -> Resu
 
 async fn run(cli: Cli) -> Result<()> {
     if let Cmd::Daemon { cmd } = &cli.cmd {
-        return daemon_cmd(cmd).await;
+        return daemon_cmd(cmd, cli.json).await;
     }
     let c = connect().await?;
     let json_out = cli.json;
@@ -531,6 +531,10 @@ async fn run(cli: Cli) -> Result<()> {
             let fut = c.call("login", json!({ "email": email, "password": password, "remember": !no_remember }));
             let v = with_prompts(&c, fut).await?;
             let name = v.pointer("/account/team_name").and_then(Value::as_str).unwrap_or("");
+            if json_out {
+                done(true, "", json!({ "account": v.get("account"), "teams": v.get("teams") }));
+                return Ok(());
+            }
             println!("✓ Signed in ({name})");
             if let Some(teams) = v.get("teams").and_then(Value::as_array).filter(|t| t.len() > 1) {
                 println!("This account has {} teams; switch with `loadside team <TEAM_ID>`:", teams.len());
@@ -1023,14 +1027,23 @@ async fn run(cli: Cli) -> Result<()> {
                 print(&v);
                 return Ok(());
             }
+            // With --json --follow: one JSON object per line (NDJSON).
             for l in v.as_array().cloned().unwrap_or_default() {
-                println!("{} {:>5} {}", fmt_ts(l["ts"].as_i64().unwrap_or(0)), l["level"].as_str().unwrap_or(""), l["message"].as_str().unwrap_or(""));
+                if json_out {
+                    println!("{}", serde_json::to_string(&l).unwrap_or_default());
+                } else {
+                    println!("{} {:>5} {}", fmt_ts(l["ts"].as_i64().unwrap_or(0)), l["level"].as_str().unwrap_or(""), l["message"].as_str().unwrap_or(""));
+                }
             }
             if follow {
                 let mut rx = c.take_events().await.context("no event stream")?;
                 while let Some(ev) = rx.recv().await {
                     if let Event::Log { line } = ev {
-                        println!("{} {:>5} {}", fmt_ts(line.ts), line.level, line.message);
+                        if json_out {
+                            println!("{}", serde_json::to_string(&line).unwrap_or_default());
+                        } else {
+                            println!("{}", fmt_log(&line));
+                        }
                     }
                 }
             }
@@ -1063,50 +1076,99 @@ where
     F: std::future::Future<Output = Result<Value, Failure>>,
 {
     let mut rx = c.take_events().await.context("no event stream")?;
+    let mut desk = PromptDesk::default();
     tokio::pin!(fut);
     loop {
         tokio::select! {
             r = &mut fut => return r.map_err(anyhow::Error::new),
-            Some(ev) = rx.recv() => {
-                if let Event::Prompt { prompt } = ev {
-                    answer_prompt(c, &prompt).await?;
-                }
-            }
+            Some(line) = next_line(&mut desk.lines), if desk.pending.is_some() => desk.answer(c, line).await?,
+            Some(ev) = rx.recv() => match ev {
+                Event::Prompt { prompt } => desk.open(c, prompt).await?,
+                Event::PromptClosed { id } => desk.closed(&id),
+                _ => {}
+            },
         }
     }
 }
 
-async fn answer_prompt(c: &Client, p: &Prompt) -> Result<()> {
-    // Without a terminal (an agent, a script, a pipe) nothing can be typed:
-    // explain how to answer instead of reading an empty line, which would
-    // cancel the sign-in.
-    if !stdin_is_terminal() {
-        match p.kind.as_str() {
-            "two_factor" => {
-                if let Some(e) = p.payload["lastError"].as_str().or(p.payload["last_error"].as_str()) {
-                    eprintln!("⚠ {e}");
+/// Answers the daemon's prompts (2FA code, certificate to revoke) on the
+/// terminal without blocking the event loop. Lines come from one reader
+/// thread, so a prompt answered elsewhere (the app, `answer-2fa`) or one that
+/// times out doesn't leave the command stuck reading stdin.
+#[derive(Default)]
+struct PromptDesk {
+    lines: Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
+    pending: Option<Prompt>,
+}
+
+/// The next line typed, or never if no reader was started.
+async fn next_line(lines: &mut Option<tokio::sync::mpsc::UnboundedReceiver<String>>) -> Option<String> {
+    match lines {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+impl PromptDesk {
+    async fn open(&mut self, c: &Client, p: Prompt) -> Result<()> {
+        // Without a terminal (an agent, a script, a pipe) nothing can be
+        // typed: explain how to answer instead of reading an empty line,
+        // which would cancel the sign-in.
+        if !stdin_is_terminal() {
+            return answer_without_terminal(c, &p).await;
+        }
+        if !matches!(p.kind.as_str(), "two_factor" | "max_certs") {
+            return Ok(());
+        }
+        show_prompt(&p);
+        if self.lines.is_none() {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            // A plain thread: it may stay blocked on stdin after the last
+            // prompt, and must not keep the process (or runtime) alive.
+            std::thread::spawn(move || {
+                let stdin = std::io::stdin();
+                loop {
+                    let mut s = String::new();
+                    match stdin.read_line(&mut s) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if tx.send(s.trim_end_matches(['\r', '\n']).to_string()).is_err() {
+                                break;
+                            }
+                        }
+                    }
                 }
-                let sms = p.payload["sms"].as_bool().unwrap_or(false);
-                eprintln!(
-                    "Apple needs a verification code ({}). Answer within 10 minutes from another shell:\n  loadside answer-2fa <CODE>\nor in the Loadside app. Waiting…",
-                    if sms { "sent by SMS" } else { "shown on your trusted Apple devices" }
-                );
-                return Ok(());
-            }
-            "max_certs" => {
-                eprintln!("Your account is at its development certificate limit, and there's no terminal to choose one to revoke, so this is cancelled.");
-                for cert in p.payload["certificates"].as_array().cloned().unwrap_or_default() {
-                    eprintln!("  {}  machine: {}{}", cert["serial_number"].as_str().unwrap_or(""), cert["machine_name"].as_str().unwrap_or("?"),
-                        if cert["ours"].as_bool() == Some(true) { " (Loadside)" } else { "" });
-                }
-                eprintln!("Revoke one with `loadside revoke-cert <SERIAL>` (apps signed with it stop launching until refreshed), then retry.");
-                c.call("respond", json!({ "prompt_id": p.id, "value": { "revoke": [] } })).await.map_err(anyhow::Error::new)?;
-                return Ok(());
-            }
-            _ => return Ok(()),
+            });
+            self.lines = Some(rx);
+        }
+        self.pending = Some(p);
+        Ok(())
+    }
+
+    fn closed(&mut self, id: &str) {
+        if self.pending.as_ref().is_some_and(|p| p.id == id) {
+            self.pending = None;
+            eprintln!("\n(answered elsewhere; continuing)");
         }
     }
-    let value = match p.kind.as_str() {
+
+    async fn answer(&mut self, c: &Client, line: String) -> Result<()> {
+        let Some(p) = self.pending.take() else { return Ok(()) };
+        let value = prompt_value(&p, line.trim());
+        match c.call("respond", json!({ "prompt_id": p.id, "value": value })).await {
+            Ok(_) => Ok(()),
+            // Answered in the app or timed out just before this line arrived.
+            Err(f) if f.code == "not_found" => {
+                eprintln!("(that prompt was already closed; continuing)");
+                Ok(())
+            }
+            Err(f) => Err(anyhow::Error::new(f)),
+        }
+    }
+}
+
+fn show_prompt(p: &Prompt) {
+    match p.kind.as_str() {
         "two_factor" => {
             if let Some(e) = p.payload["lastError"].as_str().or(p.payload["last_error"].as_str()) {
                 eprintln!("⚠ {e}");
@@ -1119,8 +1181,26 @@ async fn answer_prompt(c: &Client, p: &Prompt) -> Result<()> {
                 let list = numbers.iter().map(|n| format!("{} (••{})", n["id"], n["lastTwoDigits"].as_str().unwrap_or(""))).collect::<Vec<_>>().join(", ");
                 eprintln!("  Type `sms <id>` to get a text instead: {list}");
             }
-            let line = tokio::task::spawn_blocking(|| prompt_line("Code: ")).await??;
-            let line = line.trim();
+            eprint!("Code: ");
+        }
+        "max_certs" => {
+            let certs = p.payload["certificates"].as_array().cloned().unwrap_or_default();
+            eprintln!("Your account is at its development certificate limit. Revoking one makes apps signed with it stop launching until refreshed.");
+            for (i, cert) in certs.iter().enumerate() {
+                eprintln!("  [{}] {}  machine: {}{}", i + 1, cert["serial_number"].as_str().unwrap_or(""), cert["machine_name"].as_str().unwrap_or("?"),
+                    if cert["ours"].as_bool() == Some(true) { " (Loadside)" } else { "" });
+            }
+            eprint!("Revoke which? (number, empty to abort): ");
+        }
+        _ => {}
+    }
+    let _ = std::io::stderr().flush();
+}
+
+/// The `respond` value for a typed line.
+fn prompt_value(p: &Prompt, line: &str) -> Value {
+    match p.kind.as_str() {
+        "two_factor" => {
             if let Some(id) = line.strip_prefix("sms ") {
                 json!({ "SendSms": id.trim().parse::<u32>().unwrap_or(0) })
             } else if line.eq_ignore_ascii_case("resend") {
@@ -1133,20 +1213,42 @@ async fn answer_prompt(c: &Client, p: &Prompt) -> Result<()> {
         }
         "max_certs" => {
             let certs = p.payload["certificates"].as_array().cloned().unwrap_or_default();
-            eprintln!("Your account is at its development certificate limit. Revoking one makes apps signed with it stop launching until refreshed.");
-            for (i, cert) in certs.iter().enumerate() {
-                eprintln!("  [{}] {}  machine: {}{}", i + 1, cert["serial_number"].as_str().unwrap_or(""), cert["machine_name"].as_str().unwrap_or("?"),
-                    if cert["ours"].as_bool() == Some(true) { " (Loadside)" } else { "" });
-            }
-            let line = tokio::task::spawn_blocking(|| prompt_line("Revoke which? (number, empty to abort): ")).await??;
-            match line.trim().parse::<usize>().ok().and_then(|n| certs.get(n.wrapping_sub(1))) {
+            match line.parse::<usize>().ok().and_then(|n| certs.get(n.wrapping_sub(1))) {
                 Some(cert) => json!({ "revoke": [cert["serial_number"]] }),
                 None => json!({ "revoke": [] }),
             }
         }
-        _ => return Ok(()),
-    };
-    c.call("respond", json!({ "prompt_id": p.id, "value": value })).await.map_err(anyhow::Error::new)?;
+        _ => Value::Null,
+    }
+}
+
+async fn answer_without_terminal(c: &Client, p: &Prompt) -> Result<()> {
+    match p.kind.as_str() {
+        "two_factor" => {
+            if let Some(e) = p.payload["lastError"].as_str().or(p.payload["last_error"].as_str()) {
+                eprintln!("⚠ {e}");
+            }
+            let sms = p.payload["sms"].as_bool().unwrap_or(false);
+            eprintln!(
+                "Apple needs a verification code ({}). Answer within 10 minutes from another shell:\n  loadside answer-2fa <CODE>\nor in the Loadside app. Waiting…",
+                if sms { "sent by SMS" } else { "shown on your trusted Apple devices" }
+            );
+        }
+        "max_certs" => {
+            eprintln!("Your account is at its development certificate limit, and there's no terminal to choose one to revoke, so this is cancelled.");
+            for cert in p.payload["certificates"].as_array().cloned().unwrap_or_default() {
+                eprintln!("  {}  machine: {}{}", cert["serial_number"].as_str().unwrap_or(""), cert["machine_name"].as_str().unwrap_or("?"),
+                    if cert["ours"].as_bool() == Some(true) { " (Loadside)" } else { "" });
+            }
+            eprintln!("Revoke one with `loadside revoke-cert <SERIAL>` (apps signed with it stop launching until refreshed), then retry.");
+            match c.call("respond", json!({ "prompt_id": p.id, "value": { "revoke": [] } })).await {
+                Ok(_) => {}
+                Err(f) if f.code == "not_found" => {}
+                Err(f) => return Err(anyhow::Error::new(f)),
+            }
+        }
+        _ => {}
+    }
     Ok(())
 }
 
@@ -1192,8 +1294,16 @@ async fn follow_jobs(c: &Client, job_ids: &[String], json_out: bool) -> Result<V
     let mut printed: std::collections::HashMap<String, String> = Default::default();
     let mut finished = Vec::new();
     let mut failed: Vec<FailedJob> = Vec::new();
+    let mut desk = PromptDesk::default();
     while !pending.is_empty() {
-        let Some(ev) = rx.recv().await else {
+        let ev = tokio::select! {
+            Some(line) = next_line(&mut desk.lines), if desk.pending.is_some() => {
+                desk.answer(c, line).await?;
+                continue;
+            }
+            ev = rx.recv() => ev,
+        };
+        let Some(ev) = ev else {
             return Err(Failure::new("daemon_gone", "Lost the connection to loadsided while the job was running.")
                 .with_hint(format!("The job may still finish; check with `loadside jobs`. Job(s): {}", job_ids.join(", ")))
                 .into());
@@ -1204,14 +1314,17 @@ async fn follow_jobs(c: &Client, job_ids: &[String], json_out: bool) -> Result<V
                     eprintln!();
                     last_len = 0;
                 }
-                answer_prompt(c, &prompt).await?;
+                desk.open(c, prompt).await?;
             }
+            Event::PromptClosed { id } => desk.closed(&id),
             Event::Job { job } if pending.contains(job.id.as_str()) => {
                 let done = matches!(job.status, JobStatus::Succeeded | JobStatus::Failed | JobStatus::Cancelled);
                 if !done {
                     last_stage.insert(job.id.clone(), (job.stage.clone(), job.progress));
                 }
                 match mode {
+                    // Don't draw over a prompt that's waiting for input.
+                    ProgressMode::Bar if desk.pending.is_some() && !done => {}
                     ProgressMode::Bar => {
                         // Another job's progress starts on a fresh line.
                         if current.as_deref() != Some(job.id.as_str()) {
@@ -1515,14 +1628,14 @@ pub fn launch_agent_plist(bin: &Path) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-async fn daemon_cmd(cmd: &DaemonCmd) -> Result<()> {
+async fn daemon_cmd(cmd: &DaemonCmd, json_out: bool) -> Result<()> {
     let target = format!("gui/{}/{}", uid(), paths::LAUNCH_AGENT_LABEL);
     let domain = format!("gui/{}", uid());
     let plist = paths::launch_agent_path();
     match cmd {
         DaemonCmd::Install { bin } => {
             let bin = match bin {
-                Some(b) => std::fs::canonicalize(b)?,
+                Some(b) => std::fs::canonicalize(b).map_err(|e| anyhow::anyhow!("[missing_binary] {} doesn't exist ({e}). Reinstall Loadside.", b.display()))?,
                 None => sibling_daemon()?,
             };
             paths::ensure_dirs()?;
@@ -1579,7 +1692,7 @@ async fn daemon_cmd(cmd: &DaemonCmd) -> Result<()> {
                     paths::log_dir().join("loadsided.log").display()
                 );
             }
-            println!("✓ loadsided will run at login ({})", bin.display());
+            done(json_out, &format!("✓ loadsided will run at login ({})", bin.display()), json!({ "bin": bin.display().to_string() }));
         }
         DaemonCmd::Uninstall => {
             let _ = launchctl(&["bootout", &target]);
@@ -1606,11 +1719,11 @@ async fn daemon_cmd(cmd: &DaemonCmd) -> Result<()> {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => bail!("couldn't remove {} (it would start Loadside at login): {e}", menubar.display()),
             }
-            println!("✓ Background service removed (app, settings and apps list are kept)");
+            done(json_out, "✓ Background service removed (app, settings and apps list are kept)", json!({}));
         }
         DaemonCmd::Start => {
             connect().await?;
-            println!("✓ running");
+            done(json_out, "✓ running", json!({ "running": true }));
         }
         DaemonCmd::Stop => {
             if plist.exists() {
@@ -1619,9 +1732,9 @@ async fn daemon_cmd(cmd: &DaemonCmd) -> Result<()> {
             match Client::connect_default().await {
                 Ok(c) => {
                     let _ = c.call("shutdown", json!({})).await;
-                    println!("✓ stopped");
+                    done(json_out, "✓ stopped", json!({ "was_running": true }));
                 }
-                Err(_) => println!("not running"),
+                Err(_) => done(json_out, "not running", json!({ "was_running": false })),
             }
         }
         DaemonCmd::Restart => {
@@ -1630,20 +1743,30 @@ async fn daemon_cmd(cmd: &DaemonCmd) -> Result<()> {
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
             connect().await?;
-            println!("✓ restarted");
+            done(json_out, "✓ restarted", json!({ "running": true }));
         }
         DaemonCmd::Status => {
-            println!("LaunchAgent: {}", if plist.exists() { plist.display().to_string() } else { "not installed".into() });
-            match Client::connect_default().await {
+            let agent = plist.exists().then(|| plist.display().to_string());
+            let (running, version, pid, rss_kb) = match Client::connect_default().await {
                 Ok(c) => {
                     let v = c.call("ping", json!({})).await.map_err(anyhow::Error::new)?;
                     let pid = v["pid"].as_u64().unwrap_or(0);
                     let rss = std::process::Command::new("/bin/ps").args(["-o", "rss=", "-p", &pid.to_string()]).output().ok()
                         .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok());
-                    println!("Daemon: running, version {}, pid {pid}{}", v["version"].as_str().unwrap_or(""),
-                        rss.map(|k| format!(", {:.1} MB RAM", k as f64 / 1024.0)).unwrap_or_default());
+                    (true, v["version"].as_str().map(str::to_string), Some(pid), rss)
                 }
-                Err(_) => println!("Daemon: not running"),
+                Err(_) => (false, None, None, None),
+            };
+            if json_out {
+                done(true, "", json!({ "launch_agent": agent, "running": running, "version": version, "pid": pid, "rss_kb": rss_kb }));
+            } else {
+                println!("LaunchAgent: {}", agent.unwrap_or_else(|| "not installed".into()));
+                if running {
+                    println!("Daemon: running, version {}, pid {}{}", version.unwrap_or_default(), pid.unwrap_or(0),
+                        rss_kb.map(|k| format!(", {:.1} MB RAM", k as f64 / 1024.0)).unwrap_or_default());
+                } else {
+                    println!("Daemon: not running");
+                }
             }
         }
     }
@@ -1697,6 +1820,36 @@ mod tests {
         assert_eq!(f2.message, "macOS blocked the background service.");
         // Messages that are their own detail aren't repeated as the cause.
         assert!(!render_failure(&f, None).contains("cause:"));
+    }
+
+    #[test]
+    fn typed_lines_map_to_prompt_answers() {
+        let tfa = Prompt { id: "p1".into(), kind: "two_factor".into(), payload: json!({}), created_at: 0 };
+        assert_eq!(prompt_value(&tfa, "123456"), json!({ "SubmitCode": "123456" }));
+        assert_eq!(prompt_value(&tfa, "sms 2"), json!({ "SendSms": 2 }));
+        assert_eq!(prompt_value(&tfa, "resend"), json!("ResendCode"));
+        assert_eq!(prompt_value(&tfa, ""), json!("Abort"));
+        let certs = Prompt {
+            id: "p2".into(),
+            kind: "max_certs".into(),
+            payload: json!({ "certificates": [{ "serial_number": "AA" }, { "serial_number": "BB" }] }),
+            created_at: 0,
+        };
+        assert_eq!(prompt_value(&certs, "2"), json!({ "revoke": ["BB"] }));
+        assert_eq!(prompt_value(&certs, "9"), json!({ "revoke": [] }));
+        assert_eq!(prompt_value(&certs, ""), json!({ "revoke": [] }));
+    }
+
+    #[tokio::test]
+    async fn closed_prompt_is_dropped() {
+        let mut desk = PromptDesk {
+            lines: None,
+            pending: Some(Prompt { id: "p1".into(), kind: "two_factor".into(), payload: json!({}), created_at: 0 }),
+        };
+        desk.closed("other");
+        assert!(desk.pending.is_some());
+        desk.closed("p1");
+        assert!(desk.pending.is_none());
     }
 
     #[test]

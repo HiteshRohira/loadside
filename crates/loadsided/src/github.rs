@@ -556,13 +556,7 @@ impl Engine {
                         } else {
                             g.available_release = None;
                             if g.installed_release_id.is_none() {
-                                let ver_eq = a.version.as_deref().is_some_and(|v| {
-                                    github::compare_versions(&release.tag, v) == Some(std::cmp::Ordering::Equal)
-                                        || release
-                                            .tag
-                                            .trim_start_matches(['v', 'V'])
-                                            .eq_ignore_ascii_case(v.trim_start_matches(['v', 'V']))
-                                });
+                                let ver_eq = a.version.as_deref().is_some_and(|v| github::release_matches_version(&release.tag, v));
                                 if ver_eq {
                                     g.installed_release_id = Some(release.release_id);
                                     g.installed_tag = Some(release.tag.clone());
@@ -656,9 +650,15 @@ impl Engine {
     /// Verify that the GitHub repository's numeric ID matches the pinned ID (if any),
     /// protecting against account/repo rename hijack attacks.
     async fn verify_repo_ownership(&self, app_id: &str, gh: &GitHubSource) -> Result<(), Failure> {
-        let Some(expected_id) = gh.repo_id else { return Ok(()) };
         let token = self.read_github_token().await;
         let (actual_id, _) = github::fetch_repo_identity(&gh.repo, token.as_deref()).await?;
+        // Connected without an ID (a local IPA installed with --github, or the
+        // lookup failed at connect time): pin it now, before the first
+        // download, so later checks can catch a takeover of the name.
+        let Some(expected_id) = gh.repo_id else {
+            self.pin_repo_id(app_id, &gh.repo, actual_id);
+            return Ok(());
+        };
         if actual_id != expected_id {
             let fl = f(
                 "repo_hijacked",
@@ -677,6 +677,41 @@ impl Engine {
             return Err(fl);
         }
         Ok(())
+    }
+
+    /// Record `repo`'s numeric ID on the app if it has none yet (and still
+    /// tracks that repo).
+    pub(crate) fn pin_repo_id(&self, app_id: &str, repo: &str, id: u64) {
+        let mut pinned = false;
+        self.mutate_app(app_id, |a| {
+            if let Some(g) = a.github.as_mut().filter(|g| g.repo_id.is_none() && g.repo.eq_ignore_ascii_case(repo)) {
+                g.repo_id = Some(id);
+                pinned = true;
+            }
+        });
+        if pinned {
+            info!("Pinned GitHub repository {repo} (id {id}) for app {app_id}");
+            self.save_state();
+        }
+    }
+
+    /// Pin the repository ID of a just-installed app's GitHub source, in the
+    /// background (an install mustn't fail because GitHub is unreachable;
+    /// `verify_repo_ownership` pins it before the first update otherwise).
+    pub(crate) fn pin_repo_id_soon(self: &Arc<Self>, app_id: &str) {
+        let repo = {
+            let st = self.state.lock().unwrap();
+            st.app(app_id).and_then(|a| a.github.as_ref()).filter(|g| g.repo_id.is_none()).map(|g| g.repo.clone())
+        };
+        let Some(repo) = repo else { return };
+        let (engine, app_id) = (self.clone(), app_id.to_string());
+        tokio::spawn(async move {
+            let token = engine.read_github_token().await;
+            match github::fetch_repo_identity(&repo, token.as_deref()).await {
+                Ok((id, _)) => engine.pin_repo_id(&app_id, &repo, id),
+                Err(fl) => warn!("Couldn't look up GitHub repository {repo} to pin it ({}); will retry before the first update", fl.message),
+            }
+        });
     }
 
     /// Called by `run_refresh` for apps with `UpdatePolicy::OnRefresh` (or `Immediate`).
@@ -1040,6 +1075,9 @@ impl Engine {
                 }
                 Ok(())
             }
+            // Nothing newer to install: the app is fine, so this isn't recorded
+            // as a failure (no warning on the app, no update backoff).
+            Err(fl) if fl.code == "up_to_date" => Err(fl),
             Err(fl) => {
                 let transient = matches!(
                     fl.code.as_str(),
@@ -1066,7 +1104,7 @@ impl Engine {
                 let repeat = rec.last_error.as_ref().is_some_and(|e| e.code == fl.code);
                 if background
                     && !repeat
-                    && !matches!(fl.code.as_str(), "not_on_device" | "device_not_found" | "needs_2fa" | "up_to_date")
+                    && !matches!(fl.code.as_str(), "not_on_device" | "device_not_found" | "needs_2fa")
                 {
                     self.notify(
                         &format!("Couldn't update {}", rec.name),

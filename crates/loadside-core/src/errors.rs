@@ -217,7 +217,11 @@ pub fn classify(detail: &str, dev_code: Option<i64>, auth_code: Option<i64>) -> 
         return f("trust_denied", "The device refused to trust this Mac.",
             "Unplug and reconnect the device, then tap \"Trust\".");
     }
-    if has(&t, &["invalidhostid", "pairing file", "pair record", "pairrecord", "nopairingrecord"]) {
+    // "reading pair record" is also the context of a usbmuxd timeout or
+    // socket error while fetching it, which isn't a pairing problem.
+    if has(&t, &["invalidhostid", "pairing file", "pair record", "pairrecord", "nopairingrecord"])
+        && !has(&t, &["timed out", "timeout", "socket io failed", "connection refused", "broken pipe", "connection reset"])
+    {
         return f("not_paired", "This Mac isn't paired with the device.",
             "Connect over USB, unlock the device and tap \"Trust\". Opening Finder once with the device connected also creates the pairing.");
     }
@@ -358,10 +362,10 @@ pub fn code_meta(code: &str) -> CodeMeta {
         "anisette_rejected" | "max_certs" | "app_id_limit" | "signing_key_requested" => ("apple", Some(false)),
         // The IPA / options
         "encrypted_ipa" | "invalid_ipa" | "inject_no_space" | "inject_unsupported" | "inject_missing" | "unsafe_bundle" | "invalid_bundle_id"
-        | "file_not_found" | "source_missing" | "verification_failed" => ("app", Some(false)),
+        | "file_not_found" | "source_missing" | "verification_failed" | "bundle_id_mismatch" => ("app", Some(false)),
         "network" => ("network", Some(true)),
         "github_rate_limit" | "download_incomplete" | "checksum_mismatch" | "github_http" | "github_download" => ("github", Some(true)),
-        c if c.starts_with("github_") || c.starts_with("asset_") || matches!(c, "invalid_repo" | "invalid_url" | "no_github" | "no_ipa_asset" | "up_to_date") => {
+        c if c.starts_with("github_") || c.starts_with("asset_") || matches!(c, "invalid_repo" | "invalid_url" | "no_github" | "no_ipa_asset" | "up_to_date" | "invalid_asset" | "no_releases" | "repo_hijacked") => {
             ("github", Some(false))
         }
         "daemon_gone" | "daemon_unavailable" | "busy" | "already_queued" | "timeout" | "cancelled" => ("loadside", Some(true)),
@@ -471,6 +475,23 @@ mod tests {
         assert_eq!(c("error sending request: operation timed out"), "network");
         // The fallback hint no longer points only at the app.
         assert!(classify("weird", None, None).hint.unwrap().contains("loadside logs"));
+    }
+
+    #[test]
+    fn usbmuxd_trouble_while_reading_the_pair_record_is_not_a_pairing_problem() {
+        let t = "reading pair record: device socket io failed: timed out reading pair record from usbmuxd";
+        assert_ne!(classify(t, None, None).code, "not_paired");
+        assert!(classify(t, None, None).retryable == Some(true), "{:?}", classify(t, None, None));
+        assert_eq!(classify("reading pair record: NoPairingRecord", None, None).code, "not_paired");
+    }
+
+    #[test]
+    fn github_codes_have_metadata() {
+        for c in ["repo_hijacked", "no_releases", "invalid_asset"] {
+            assert_eq!(code_meta(c).category, "github", "{c}");
+            assert_eq!(code_meta(c).retryable, Some(false), "{c}");
+        }
+        assert_eq!(code_meta("bundle_id_mismatch").category, "app");
     }
 
     #[test]

@@ -211,13 +211,41 @@ final class Store {
         return dir.appendingPathComponent(name)
     }
 
-    /// job id → where the user wanted the exported IPA.
+    /// job id → where the user wants the exported IPA (until it's saved there).
+    var pendingExports: [String: URL] = [:]
+    /// job id → where the exported IPA was saved (for "Show in Finder").
     var exportDestinations: [String: URL] = [:]
 
+    /// Save job `jobId`'s exported IPA at `dest` once it's done (or now, if
+    /// it already finished before the caller got its id back).
+    func expectExport(job jobId: String, to dest: URL) {
+        pendingExports[jobId] = dest
+        if let j = jobs.first(where: { $0.id == jobId }), j.status == .succeeded, j.kind == .export {
+            finishExport(j)
+        }
+    }
+
     private func finishExport(_ job: JobInfo) {
-        guard let dest = exportDestinations[job.id], let out = job.outputPath else { return }
-        exportDestinations[job.id] = nil
-        let src = URL(fileURLWithPath: out)
+        // Taken out first, so a snapshot re-applied after a reconnect (or a
+        // repeated event) never runs this twice for the same job.
+        guard let dest = pendingExports.removeValue(forKey: job.id), let out = job.outputPath else { return }
+        let jobId = job.id
+        // Large IPAs take a while to copy: keep it off the main actor.
+        Task.detached {
+            let result = Self.saveExport(from: URL(fileURLWithPath: out), to: dest)
+            await MainActor.run {
+                switch result {
+                case .success:
+                    self.exportDestinations[jobId] = dest
+                case .failure(let error):
+                    self.exportErrors[jobId] = "It's still at \(out). (\(error.localizedDescription))"
+                    self.banner = Banner(title: "Couldn't save the signed IPA", message: "It's at \(out). (\(error.localizedDescription))", isError: true)
+                }
+            }
+        }
+    }
+
+    nonisolated private static func saveExport(from src: URL, to dest: URL) -> Result<Void, Error> {
         let fm = FileManager.default
         // Copy next to the destination first, then swap it in: the old file
         // survives anything that fails along the way (a full disk, say).
@@ -230,11 +258,10 @@ final class Store {
                 try fm.moveItem(at: partial, to: dest)
             }
             try? fm.removeItem(at: src.deletingLastPathComponent())
-            exportDestinations[job.id] = dest // remembered for "Show in Finder"
+            return .success(())
         } catch {
             try? fm.removeItem(at: partial)
-            exportErrors[job.id] = "It's still at \(out). (\(error.localizedDescription))"
-            banner = Banner(title: "Couldn't save the signed IPA", message: "It's at \(out). (\(error.localizedDescription))", isError: true)
+            return .failure(error)
         }
     }
 
@@ -282,15 +309,16 @@ final class Store {
             }
             let p = Process()
             p.executableURL = cli
-            p.arguments = ["daemon", "install", "--bin", daemon.path]
-            let errPipe = Pipe()
-            p.standardError = errPipe
-            p.standardOutput = FileHandle.nullDevice
+            // --json: failures come back as {"ok": false, "error": {code, message, ...}} on stdout.
+            p.arguments = ["--json", "daemon", "install", "--bin", daemon.path]
+            let outPipe = Pipe()
+            p.standardError = FileHandle.nullDevice
+            p.standardOutput = outPipe
             var err: ServiceError?
             do {
                 try p.run()
                 // Drain before waiting: a full pipe would block the child forever.
-                let data = errPipe.fileHandleForReading.readDataToEndOfFile()
+                let data = outPipe.fileHandleForReading.readDataToEndOfFile()
                 p.waitUntilExit()
                 let text = String(data: data, encoding: .utf8) ?? ""
                 if p.terminationStatus != 0 { err = Self.parseServiceError(text) }
@@ -333,15 +361,30 @@ final class Store {
         return p.terminationStatus == 0
     }
 
+    /// The CLI's error: its `--json` document, or (older/odd output) the
+    /// text form, either "error: [code] message" or "error: message" followed
+    /// by a "  code:  <code> (…)" line.
     nonisolated static func parseServiceError(_ text: String) -> ServiceError {
-        var t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallback = "The background service couldn't be started."
+        if let data = text.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let e = obj["error"] as? [String: Any] {
+            let code = (e["code"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "bootstrap_failed"
+            let message = (e["message"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? fallback
+            return ServiceError(code: code, message: message)
+        }
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: true).map { $0.trimmingCharacters(in: .whitespaces) }
+        var t = lines.first ?? ""
         if t.hasPrefix("error: ") { t = String(t.dropFirst(7)) }
         var code = "bootstrap_failed"
         if t.hasPrefix("["), let end = t.firstIndex(of: "]") {
             code = String(t[t.index(after: t.startIndex)..<end])
             t = String(t[t.index(after: end)...]).trimmingCharacters(in: .whitespaces)
+        } else if let line = lines.first(where: { $0.hasPrefix("code:") }),
+                  let token = line.dropFirst(5).split(separator: " ").first {
+            code = String(token)
         }
-        return ServiceError(code: code, message: t.isEmpty ? "The background service couldn't be started." : t)
+        return ServiceError(code: code, message: t.isEmpty ? fallback : t)
     }
 
     func restartDaemon() async {

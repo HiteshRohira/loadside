@@ -617,7 +617,7 @@ struct InstallSheet: View {
             try await store.install(InstallParams(path: staged, deviceUdid: deviceUdid.isEmpty ? nil : deviceUdid, options: options, exportPath: staging.path, install: false))
         }
         if let jobId {
-            store.exportDestinations[jobId] = out
+            store.expectExport(job: jobId, to: out)
             store.unstageWhenDone(job: jobId, paths: inputs)
         }
     }

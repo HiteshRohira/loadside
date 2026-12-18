@@ -1118,6 +1118,13 @@ pub fn compare_versions(a: &str, b: &str) -> Option<Ordering> {
 }
 
 /// Decide whether `candidate` represents a newer release than what is currently installed.
+/// Whether release `tag` is version `version` ("v1.2.0" vs "1.2.0", and
+/// numerically equal forms like "1.2" vs "1.2.0").
+pub fn release_matches_version(tag: &str, version: &str) -> bool {
+    compare_versions(tag, version) == Some(std::cmp::Ordering::Equal)
+        || tag.trim().trim_start_matches(['v', 'V']).eq_ignore_ascii_case(version.trim().trim_start_matches(['v', 'V']))
+}
+
 pub fn is_newer_release(
     installed_release_id: Option<u64>,
     installed_tag: Option<&str>,
@@ -1156,6 +1163,15 @@ pub fn is_newer_release(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn release_tag_matches_installed_version() {
+        assert!(super::release_matches_version("v1.2.0", "1.2.0"));
+        assert!(super::release_matches_version("1.2", "1.2.0"));
+        assert!(super::release_matches_version("V2.0-beta", "2.0-beta"));
+        // A newer local build is not the older pending release.
+        assert!(!super::release_matches_version("v1.1.0", "1.2.0"));
+    }
+
     use super::*;
 
     fn sample_asset(name: &str) -> ReleaseAsset {
