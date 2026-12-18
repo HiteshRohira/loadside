@@ -13,7 +13,7 @@ use isideload::{
     },
     util::callbacks::{ExtensionsBehaviorCallbackBox, MaxCertsCallbackBox},
 };
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::{
     account::{self, CertSummary, Session},
@@ -181,15 +181,47 @@ pub async fn run(
         let t = req.device.context("no device selected to install on")?;
         progress("Connecting to device", 0.64);
         let mut conn = (t.connect)().await?;
-        info!("Installing over {}", conn.describe());
+        let first_route = conn.describe();
+        info!("Installing over {first_route}");
         progress("Installing", 0.65);
         let p3 = progress.clone();
-        conn.install(&signed, move |pct| {
+        let on_progress = move |pct: u64| {
             let stage = if pct < 70 { "Uploading to device" } else { "Installing" };
             p3(stage, 0.65 + (pct as f32 / 100.0) * 0.35)
-        })
-        .await
-        .context("installation failed")?;
+        };
+        let first = conn.install(&signed, on_progress.clone()).await;
+        match first {
+            Ok(()) => {}
+            // The link dropped (phone locked/slept, Wi-Fi blip, usbmuxd lost
+            // it). Installing again is safe (it's an upgrade), so wait for the
+            // device to come back on any route (CoreDevice included) and retry
+            // once instead of failing the whole job.
+            Err(e) if crate::errors::is_connection_drop(&e) => {
+                warn!("Lost the connection to {} while installing over {first_route} ({e:#}); waiting for it to come back", t.name);
+                progress("Connection dropped, reconnecting", 0.66);
+                match reconnect(&t.connect, RECONNECT_WINDOW).await {
+                    Some(mut c2) => {
+                        let route = c2.describe();
+                        info!("Retrying install over {route}");
+                        progress("Installing (retry)", 0.66);
+                        c2.install(&signed, on_progress).await.with_context(|| {
+                            format!("installation failed (the connection over {first_route} dropped mid-install: {e:#}; the retry over {route} failed too)")
+                        })?;
+                        warnings.push(format!(
+                            "The connection to {} dropped during the install over {first_route}; it finished on a retry over {route}.",
+                            t.name
+                        ));
+                    }
+                    None => {
+                        return Err(e.context(format!(
+                            "installation failed: the device disconnected (over {first_route}) and didn't come back within {} s",
+                            RECONNECT_WINDOW.as_secs()
+                        )));
+                    }
+                }
+            }
+            Err(e) => return Err(e.context("installation failed")),
+        }
         info!("Installed {} ({})", final_info.name, final_info.bundle_id);
     }
 
@@ -212,10 +244,62 @@ pub async fn run(
     })
 }
 
+/// How long to wait for a device that dropped mid-install to come back.
+const RECONNECT_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Poll `connect` until it hands back a connection or `window` runs out.
+/// The first try waits a moment, so a usbmuxd entry that's about to be
+/// removed isn't picked up again.
+pub(crate) async fn reconnect(connect: &Connector, window: std::time::Duration) -> Option<device::Conn> {
+    let deadline = tokio::time::Instant::now() + window;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(2).min(window)).await;
+        if let Ok(c) = connect().await {
+            return Some(c);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+    }
+}
+
 pub fn new_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
 pub fn new_uuid() -> String {
     uuid::Uuid::new_v4().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    fn fake_connector(fail_times: usize, calls: Arc<AtomicUsize>) -> Connector {
+        Arc::new(move || {
+            let calls = calls.clone();
+            Box::pin(async move {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                if n < fail_times { anyhow::bail!("not back yet") } else { Ok(device::Conn::CoreDevice("UDID".into())) }
+            })
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_waits_for_the_device_to_come_back() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = reconnect(&fake_connector(3, calls.clone()), Duration::from_secs(30)).await;
+        assert!(matches!(c, Some(device::Conn::CoreDevice(ref u)) if u == "UDID"));
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_gives_up_after_the_window() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = reconnect(&fake_connector(usize::MAX, calls.clone()), Duration::from_secs(10)).await;
+        assert!(c.is_none());
+        assert!(calls.load(Ordering::SeqCst) >= 5);
+    }
 }

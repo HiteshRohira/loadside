@@ -64,6 +64,16 @@ loadside dev-mode                                 # show the Developer Mode swit
 loadside logs -f | config [key value] | daemon status|install|restart
 ```
 
+### Scripts and agents
+
+Nothing prompts without a terminal. Sign in with `loadside login --email <id> --password-stdin < password-file` and answer 2FA from another shell with `loadside answer-2fa <CODE>`.
+
+When a job fails, the CLI prints the failure's code, the underlying error (for example installd's or devicectl's reason), what to do next, commands to run, and the daemon's log lines from while the job ran (`loadside logs --job <id>` shows them again). With `--json`, success and failure both print one JSON document on stdout. A failure looks like `{"ok": false, "error": {"code", "category", "message", "hint", "detail", "retryable", "next_commands"}, "jobs": [...]}`.
+
+Exit codes: `0` ok, `1` failed, `75` failed but retrying is likely to work (for example the device locked or dropped off Wi-Fi), `2` bad arguments. `loadside doctor` exits `1` until setup is complete. Progress goes to stderr as one line per stage when stderr isn't a terminal, and is silent with `--json`.
+
+If the device drops off mid-install, Loadside waits up to 30 s for it to come back on any route (usbmuxd or CoreDevice Wi-Fi) and retries once.
+
 ## What's better than Sideloadly
 
 - **Errors with fixes.** Apple, installd and lockdown errors are mapped to a plain message plus what to do (for example the free 3-app limit, 10 App IDs/week, certificate limit, a locked device, a missing Trust, an encrypted IPA). Raw details are still a click away.

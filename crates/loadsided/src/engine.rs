@@ -724,7 +724,7 @@ impl Engine {
             let result = handle.await.unwrap_or_else(|e| {
                 error!("Job {} crashed: {e}", job.id);
                 Err(f("internal", "Loadside hit an internal error while running this job.")
-                    .with_hint("Please report it with the log (Activity → Logs). Other jobs keep running."))
+                    .with_hint("Please report it with the log (Activity → Logs, or `loadside logs`). Other jobs keep running."))
             });
             self.job_inputs.lock().unwrap().remove(&job.id);
             let now = loadside_core::now();
@@ -991,10 +991,15 @@ impl Engine {
             p.device_udid.clone().filter(|u| !u.is_empty() && self.device_connected(u))
         };
 
+        let ipa_id = if install {
+            let s2 = src.clone();
+            tokio::task::spawn_blocking(move || ipa::inspect(&s2).ok().map(|i| i.bundle_id)).await.ok().flatten()
+        } else {
+            None
+        };
         // Heads-up about the free-account 3 app limit.
         if install {
-            let s2 = src.clone();
-            let ipa_id = tokio::task::spawn_blocking(move || ipa::inspect(&s2).ok().map(|i| i.bundle_id)).await.ok().flatten();
+            let ipa_id = ipa_id.clone();
             let st = self.state.lock().unwrap();
             // What this install will be signed as: the custom bundle ID if one
             // was given, plus the team suffix. Same final ID = an update.
@@ -1033,7 +1038,16 @@ impl Engine {
                 job_id,
                 background,
             )
-            .await?;
+            .await;
+        let outcome = match outcome {
+            Ok(o) => o,
+            Err(fl) => {
+                return Err(match (udid.as_deref(), ipa_id.as_deref()) {
+                    (Some(u), Some(orig)) if install => self.note_original_copy(fl, u, orig).await,
+                    _ => fl,
+                });
+            }
+        };
         let warnings = outcome.warnings.clone();
         let out = outcome.exported.as_ref().map(|p| p.display().to_string());
         self.update_job(job_id, |j| {
@@ -1156,6 +1170,34 @@ impl Engine {
             self.notify("Installed", &format!("{} is on {}.{until}", outcome.name, outcome.device_name.unwrap_or_default()));
         }
         Ok(())
+    }
+
+    /// When an install fails without a clear reason, say whether the IPA's
+    /// unmodified bundle ID (typically a copy installed by Xcode or another
+    /// tool) is on the device too: it's a separate app (Loadside appends the
+    /// team ID), but it is the first thing worth ruling out.
+    async fn note_original_copy(self: &Arc<Self>, mut fl: Failure, udid: &str, original_id: &str) -> Failure {
+        if !matches!(fl.code.as_str(), "install_failed" | "unknown" | "entitlements_invalid") {
+            return fl;
+        }
+        let check = async {
+            let mut c = self.connect(udid).await.ok()?;
+            c.installed(vec![original_id.to_string()]).await.ok()
+        };
+        if let Ok(Some(set)) = tokio::time::timeout(Duration::from_secs(20), check).await
+            && set.contains(original_id)
+        {
+            {
+                let note = format!(
+                    "{original_id} (the unmodified app, probably installed by Xcode or another tool) is also on this device. Loadside installs its own copy under a team-suffixed bundle ID, so the two are separate apps; if this keeps failing, try deleting that copy and retry."
+                );
+                fl.hint = Some(match fl.hint.take() {
+                    Some(h) => format!("{h} {note}"),
+                    None => note,
+                });
+            }
+        }
+        fl
     }
 
     async fn run_refresh(self: &Arc<Self>, job_id: &str, app_id: &str, background: bool, reinstall: bool, skip_update: bool) -> Result<(), Failure> {
@@ -1282,7 +1324,7 @@ impl Engine {
                     .await;
                 match res {
                     Ok(o) => o,
-                    Err(fl) if rec.source_path.exists() && !matches!(fl.code.as_str(), "device_not_found" | "device_locked" | "needs_2fa" | "needs_login" | "team_mismatch") => {
+                    Err(fl) if rec.source_path.exists() && !matches!(fl.code.as_str(), "device_not_found" | "device_locked" | "device_disconnected" | "device_timeout" | "device_unreachable" | "needs_2fa" | "needs_login" | "team_mismatch") => {
                         let w = format!(
                             "Couldn't install {} from GitHub ({}); refreshed the installed version instead.",
                             rel.tag, fl.message
@@ -1408,7 +1450,8 @@ impl Engine {
                 // failures: they shouldn't push the next attempt out with 30m->12h backoff.
                 let transient = matches!(
                     fl.code.as_str(),
-                    "not_on_device" | "device_not_found" | "device_locked" | "timeout" | "network" | "needs_2fa" | "needs_login"
+                    "not_on_device" | "device_not_found" | "device_locked" | "device_disconnected" | "device_timeout" | "device_unreachable"
+                        | "timeout" | "network" | "needs_2fa" | "needs_login"
                 );
                 if transient && fl.code != "not_on_device" {
                     // due_apps allows a retry after 5 minutes; make sure a

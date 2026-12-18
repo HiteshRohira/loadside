@@ -44,9 +44,33 @@ pub fn from_report(r: Report) -> anyhow::Error {
         if !msg.is_empty() && !parts.iter().any(|p| p == msg) {
             parts.push(msg.to_string());
         }
+        // idevice errors print only their own variant ("device socket io
+        // failed"); the OS error underneath ("Broken pipe", "Connection reset
+        // by peer") is what says what actually happened.
+        if let Some(SideloadError::IdeviceError(ie)) = node.downcast_current_context::<SideloadError>() {
+            for cause in source_chain(ie) {
+                if !parts.contains(&cause) {
+                    parts.push(cause);
+                }
+            }
+        }
     }
     let text = if parts.is_empty() { format!("{r}").trim().to_string() } else { parts.join(": ") };
     anyhow::Error::new(AppleError { dev_code, auth_code, text })
+}
+
+/// The `source()` chain below `e` (not `e` itself), as text.
+pub fn source_chain(e: &dyn std::error::Error) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = e.source();
+    while let Some(c) = cur {
+        let t = c.to_string();
+        if !t.trim().is_empty() {
+            out.push(t.trim().to_string());
+        }
+        cur = c.source();
+    }
+    out
 }
 
 /// First `n` characters (never splits a UTF-8 sequence).
@@ -175,7 +199,13 @@ pub fn classify(detail: &str, dev_code: Option<i64>, auth_code: Option<i64>) -> 
     }
 
     // ---- Device / installd ----
-    if has(&t, &["passwordprotected", "password protected", "device is locked", "device was still locked", "device was locked"]) {
+    if has(&t, &["running xcrun devicectl", "unable to find utility \"devicectl\"", "xcrun: error"]) {
+        return f("xcode_missing", "Installing over Wi-Fi needs Xcode's `devicectl`, and it couldn't be run.",
+            "Install Xcode (App Store) and open it once so it finishes installing its components, then retry.");
+    }
+    if has(&t, &["passwordprotected", "password protected", "device is locked", "device was still locked", "device was locked",
+        "devicelocked", "device locked", "0xe80000e2", "device must be unlocked", "while the device is locked"])
+    {
         return f("device_locked", "Your device is locked.",
             "Unlock it and keep the screen on until installation finishes.");
     }
@@ -190,6 +220,20 @@ pub fn classify(detail: &str, dev_code: Option<i64>, auth_code: Option<i64>) -> 
     if has(&t, &["invalidhostid", "pairing file", "pair record", "pairrecord", "nopairingrecord"]) {
         return f("not_paired", "This Mac isn't paired with the device.",
             "Connect over USB, unlock the device and tap \"Trust\". Opening Finder once with the device connected also creates the pairing.");
+    }
+    if has(&t, &["mismatchedapplicationidentifierentitlement", "does not match installed application's application-identifier",
+        "application-identifier entitlement string"])
+    {
+        return f("bundle_conflict", "An app with the same bundle ID is already on the device, signed by a different team or tool.",
+            "iOS won't upgrade an app across signers. Delete that copy on the device (or install under another ID with a custom bundle ID), then retry.");
+    }
+    if has(&t, &["signed with invalid entitlements", "0xe8008016", "entitlements specified in your application"]) {
+        return f("entitlements_invalid", "iOS rejected the app's entitlements.",
+            "The app asks for a capability the free provisioning profile doesn't grant (e.g. push, iCloud, Associated Domains, or an extension's App Group). Retry with extensions stripped, or remove that capability from the build.");
+    }
+    if has(&t, &["developer mode"]) && has(&t, &["disabled", "not enabled", "is off", "required"]) {
+        return f("developer_mode_off", "Developer Mode is off on the device.",
+            "On the device: Settings → Privacy & Security → Developer Mode → On, restart, and confirm. Then retry.");
     }
     if has(&t, &["maximum number of apps for free development profiles", "0xe8008021"]) {
         return f("free_app_limit", "Free Apple IDs can only have 3 sideloaded apps on a device at once.",
@@ -221,6 +265,18 @@ pub fn classify(detail: &str, dev_code: Option<i64>, auth_code: Option<i64>) -> 
         return f("device_not_found", "The device isn't connected.",
             "Connect it with a cable (or enable \"Show this iPhone when on Wi-Fi\" in Finder), unlock it, and retry.");
     }
+    if is_connection_drop_text(&t) {
+        return f("device_disconnected", "The connection to the device dropped during installation.",
+            "Wi-Fi connections drop when the iPhone locks, sleeps, or leaves the network. Unlock it, keep the screen on and stay on the same Wi-Fi until the install finishes, then run the same command again. Retrying usually works.");
+    }
+    if has(&t, &["devicectl"]) && has(&t, &["timed out"]) {
+        return f("device_timeout", "The device stopped responding during the Wi-Fi install.",
+            "Unlock the device, keep the screen on and on the same Wi-Fi as this Mac, then retry.");
+    }
+    if has(&t, &["tunnel"]) && has(&t, &["fail", "unavailable", "timed out", "could not", "couldn't", "unable"]) {
+        return f("device_unreachable", "Couldn't open the Wi-Fi connection (CoreDevice tunnel) to the device.",
+            "Unlock the device and keep it on the same Wi-Fi as this Mac, then retry. `xcrun devicectl list devices` should show it as available.");
+    }
     if has(&t, &["usbmuxd"]) && has(&t, &["connection refused", "no such file", "connect"]) {
         return f("usbmuxd", "Couldn't talk to the macOS device service (usbmuxd).",
             "Reconnect the device. If it persists, run `sudo killall -9 usbmuxd` (macOS restarts it automatically).");
@@ -240,6 +296,12 @@ pub fn classify(detail: &str, dev_code: Option<i64>, auth_code: Option<i64>) -> 
             "Inject fewer libraries, or combine tweaks into one dylib.");
     }
 
+    // ---- Install failed without a specific reason ----
+    if has(&t, &["failed to install the app on the device", "installation failed", "installing over wi-fi"]) {
+        return f("install_failed", "The device refused the install without saying why.",
+            "Common causes: the device was locked or asleep (unlock it and keep the screen on), another copy of the app installed by Xcode or another tool, or an app extension's capabilities. Retry once with the device unlocked; if it fails the same way, see the underlying error and log below.");
+    }
+
     // ---- Network ----
     if has(&t, &["dns error", "failed to lookup address", "network is unreachable", "timed out", "connection reset", "error sending request"]) {
         return f("network", "Network request failed.", "Check your internet connection and retry.");
@@ -248,7 +310,98 @@ pub fn classify(detail: &str, dev_code: Option<i64>, auth_code: Option<i64>) -> 
     let first_line = detail.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
     let msg = truncate_chars(first_line, 220);
     Failure::new("unknown", if msg.is_empty() { "Something went wrong.".to_string() } else { msg })
-        .with_hint("Open Activity → Logs for the full details.")
+        .with_hint("The log has the full details (Activity → Logs in the app, or `loadside logs` in a terminal).")
+}
+
+/// A transport-level drop while talking to the device (Wi-Fi went away,
+/// the phone slept, usbmuxd lost it) as opposed to the device refusing.
+fn is_connection_drop_text(t: &str) -> bool {
+    if has(t, &["error sending request", "http status", "https://"]) {
+        return false; // an HTTP call to Apple/GitHub, not the device
+    }
+    has(t, &["device socket io failed", "device disconnected", "device was disconnected", "device is no longer connected",
+        "kamddevicedisconnected", "lost connection to the device", "device is not connected", "connection to the device was lost",
+        "connection was interrupted", "connection interrupted"])
+        || (has(t, &["broken pipe", "connection reset by peer", "unexpected eof", "connection aborted"])
+            && has(t, &["install", "afc", "lockdown", "usbmux", "device"]))
+}
+
+/// Whether `err` is the device dropping off mid-operation (worth one retry
+/// after it reconnects, possibly over another transport).
+pub fn is_connection_drop(err: &anyhow::Error) -> bool {
+    is_connection_drop_text(&format!("{err:#}").to_lowercase())
+}
+
+/// What kind of problem a failure code is and whether retrying helps.
+pub struct CodeMeta {
+    pub category: &'static str,
+    pub retryable: Option<bool>,
+}
+
+pub fn code_meta(code: &str) -> CodeMeta {
+    let (category, retryable) = match code {
+        // Device / transport
+        "device_locked" | "trust_pending" | "device_disconnected" | "device_timeout" | "device_unreachable" | "device_not_found"
+        | "usbmuxd" | "install_failed" | "profile_mismatch" => ("device", Some(true)),
+        "trust_denied" | "not_paired" | "free_app_limit" | "ios_too_old" | "device_unsupported" | "device_full" | "bundle_conflict"
+        | "entitlements_invalid" | "developer_mode_off" | "xcode_missing" | "needs_usb" | "choose_device" | "not_on_device" => {
+            ("device", Some(false))
+        }
+        // Apple ID / session
+        "session_expired" | "prompt_timeout" => ("account", Some(true)),
+        "bad_credentials" | "account_locked" | "bad_2fa_code" | "login_cancelled" | "two_factor_blocked" | "needs_login" | "needs_2fa"
+        | "no_team" | "agreement_required" | "bad_email" | "team_mismatch" | "needs_interaction" | "prompt_cancelled" | "keychain" => {
+            ("account", Some(false))
+        }
+        // Apple's services and limits
+        "anisette_unavailable" | "apple_unavailable" | "rate_limited" => ("apple", Some(true)),
+        "anisette_rejected" | "max_certs" | "app_id_limit" | "signing_key_requested" => ("apple", Some(false)),
+        // The IPA / options
+        "encrypted_ipa" | "invalid_ipa" | "inject_no_space" | "inject_unsupported" | "inject_missing" | "unsafe_bundle" | "invalid_bundle_id"
+        | "file_not_found" | "source_missing" | "verification_failed" => ("app", Some(false)),
+        "network" => ("network", Some(true)),
+        "github_rate_limit" | "download_incomplete" | "checksum_mismatch" | "github_http" | "github_download" => ("github", Some(true)),
+        c if c.starts_with("github_") || c.starts_with("asset_") || matches!(c, "invalid_repo" | "invalid_url" | "no_github" | "no_ipa_asset" | "up_to_date") => {
+            ("github", Some(false))
+        }
+        "daemon_gone" | "daemon_unavailable" | "busy" | "already_queued" | "timeout" | "cancelled" => ("loadside", Some(true)),
+        "cli" | "needs_terminal" | "no_prompt" => ("input", Some(false)),
+        "bad_request" | "not_found" | "unknown_method" | "not_cancellable" => ("input", Some(false)),
+        "internal" | "io" | "encode" | "save_failed" => ("loadside", None),
+        _ => ("unknown", None),
+    };
+    CodeMeta { category, retryable }
+}
+
+/// Terminal commands that help with a failure code (the CLI prints these
+/// instead of the app's menu paths). `<IPA>`, `<SERIAL>` etc. are placeholders.
+pub fn cli_steps(code: &str) -> &'static [&'static str] {
+    match code {
+        "max_certs" => &["loadside certs", "loadside revoke-cert <SERIAL>"],
+        "app_id_limit" => &["loadside app-ids", "loadside install <IPA> --extensions strip   # or --extensions reuse"],
+        "free_app_limit" => &["loadside apps", "loadside remove <APP_ID> --uninstall"],
+        "session_expired" | "needs_login" | "needs_2fa" | "needs_interaction" | "bad_credentials" | "login_cancelled" | "bad_2fa_code"
+        | "prompt_timeout" | "prompt_cancelled" => &["loadside login --email <APPLE_ID> --password-stdin < password-file", "loadside answer-2fa <CODE>"],
+        "anisette_rejected" | "two_factor_blocked" => &["loadside reset-anisette", "loadside config anisette_url <URL>"],
+        "anisette_unavailable" => &["loadside config anisette_url <URL>"],
+        "team_mismatch" => &["loadside team", "loadside team <TEAM_ID>"],
+        "no_team" | "agreement_required" => &["open https://developer.apple.com/account"],
+        "device_not_found" | "device_disconnected" | "device_locked" | "device_timeout" | "device_unreachable" | "install_failed" => {
+            &["loadside devices", "loadside doctor"]
+        }
+        "choose_device" => &["loadside devices", "loadside install <IPA> -d <UDID>"],
+        "developer_mode_off" => &["loadside doctor", "loadside dev-mode -d <UDID>   # USB only"],
+        "profile_mismatch" | "verification_failed" | "entitlements_invalid" => &["loadside install <IPA> --extensions strip"],
+        "bundle_conflict" => &["loadside install <IPA> --bundle-id <NEW.BUNDLE.ID>"],
+        "encrypted_ipa" => &["loadside inspect <IPA>"],
+        "xcode_missing" => &["xcrun devicectl list devices"],
+        "usbmuxd" => &["sudo killall -9 usbmuxd"],
+        "daemon_gone" | "internal" => &["loadside daemon restart"],
+        "daemon_unavailable" => &["loadside daemon install", "loadside daemon status"],
+        "github_auth" | "github_rate_limit" | "github_forbidden" | "github_not_found" => &["loadside github-token --stdin < token-file"],
+        "already_queued" | "busy" => &["loadside jobs"],
+        _ => &[],
+    }
 }
 
 #[cfg(test)]
@@ -277,5 +430,87 @@ mod tests {
         assert!(classify(&long, None, None).message.chars().count() <= 221);
         // Leading blank lines are skipped.
         assert_eq!(classify("\n\nreal message", None, None).message, "real message");
+    }
+
+    #[test]
+    fn classifies_the_failures_from_the_chess_tutor_session() {
+        // Attempt 1: the Wi-Fi/usbmux link dropped as the install started.
+        for t in [
+            "installation failed: device socket io failed",
+            "installation failed: device socket io failed: Broken pipe (os error 32)",
+            "installation failed: the device disconnected (over usbmuxd) and didn't come back within 30 s: device socket io failed",
+        ] {
+            let f = classify(t, None, None);
+            assert_eq!(f.code, "device_disconnected", "{t}");
+            assert_eq!(f.retryable, Some(true));
+            assert_eq!(f.category.as_deref(), Some("device"));
+            assert!(f.hint.unwrap().contains("Unlock"));
+        }
+        // Attempt 2: devicectl's generic top-level error, nothing underneath.
+        let f = classify("installation failed: installing over Wi-Fi (CoreDevice): Failed to install the app on the device. (com.apple.dt.CoreDeviceError 3002)", None, None);
+        assert_eq!(f.code, "install_failed");
+        assert_eq!(f.retryable, Some(true));
+        assert!(f.hint.as_deref().unwrap().contains("locked"));
+        // ...and with the underlying reason devicectl now passes through.
+        let f = classify("installing over Wi-Fi (CoreDevice): Failed to install the app on the device. ← caused by: The device is locked. (com.apple.dt.MobileDeviceErrorCode -402653154 / 0xE800001E)", None, None);
+        assert_eq!(f.code, "device_locked");
+    }
+
+    #[test]
+    fn classifies_other_install_failures() {
+        let c = |t: &str| classify(t, None, None).code;
+        assert_eq!(c("installation failed: Upgrade's application-identifier entitlement string (FYLZK34LU2.com.x) does not match installed application's application-identifier string (ABCDE12345.com.x); rejecting upgrade."), "bundle_conflict");
+        assert_eq!(c("installation failed: ApplicationVerificationFailed: The executable was signed with invalid entitlements. (0xe8008016)"), "entitlements_invalid");
+        assert_eq!(c("running xcrun devicectl (is Xcode installed?): No such file or directory (os error 2)"), "xcode_missing");
+        assert_eq!(c("installing over Wi-Fi (CoreDevice): devicectl device timed out"), "device_timeout");
+        assert_eq!(c("installing over Wi-Fi (CoreDevice): Developer Mode is disabled on the device."), "developer_mode_off");
+        assert_eq!(c("installing over Wi-Fi (CoreDevice): Failed to establish a tunnel connection to the device."), "device_unreachable");
+        // An HTTP call that got reset is the network, not the device.
+        assert_eq!(c("signing failed: error sending request for url (https://developerservices2.apple.com/services/QH65B2/ios/listDevices.action): connection reset by peer"), "network");
+        // Plain network timeouts are still network errors.
+        assert_eq!(c("error sending request: operation timed out"), "network");
+        // The fallback hint no longer points only at the app.
+        assert!(classify("weird", None, None).hint.unwrap().contains("loadside logs"));
+    }
+
+    #[test]
+    fn connection_drop_detection() {
+        let e = anyhow::anyhow!("device socket io failed").context("installation failed");
+        assert!(is_connection_drop(&e));
+        assert!(!is_connection_drop(&anyhow::anyhow!("A valid provisioning profile for this executable was not found.")));
+        assert!(!is_connection_drop(&anyhow::anyhow!("error sending request for url (https://x/device): broken pipe")));
+    }
+
+    #[test]
+    fn every_classified_code_has_a_category() {
+        let samples = [
+            "-22406", "-20209", "-36607", "incorrect verification code", "no 2fa code provided", "too many requests",
+            "maximum number of certificates", "not enough available app ids", "session has expired", "no developer teams available",
+            "agree to the latest", "running xcrun devicectl", "device is locked", "pairingdialogresponsepending", "userdeniedpairing",
+            "pairrecord", "mismatchedapplicationidentifierentitlement", "0xe8008016", "developer mode is disabled", "0xe8008021",
+            "0xe8008015", "0xe800801c", "minimumosversion", "uisupporteddevices", "no space left", "device not found",
+            "device socket io failed", "devicectl timed out", "tunnel failed", "usbmuxd connection refused", "fairplay",
+            "no payload directory", "header padding", "failed to install the app on the device", "dns error",
+        ];
+        for t in samples {
+            let f = classify(t, None, None);
+            assert_ne!(f.code, "unknown", "{t}");
+            assert_ne!(f.category.as_deref(), Some("unknown"), "{t} -> {}", f.code);
+        }
+    }
+
+    #[test]
+    fn failures_from_older_versions_get_metadata() {
+        // A failure stored in state.json before category/retryable existed.
+        let old: Failure = serde_json::from_str(r#"{"code":"device_locked","message":"Your device is locked."}"#).unwrap();
+        assert_eq!(old.category, None);
+        let f = old.annotated();
+        assert_eq!(f.category.as_deref(), Some("device"));
+        assert_eq!(f.retryable, Some(true));
+        // Serialized failures carry the new fields.
+        let v = serde_json::to_value(Failure::new("max_certs", "x")).unwrap();
+        assert_eq!(v["category"], "apple");
+        assert_eq!(v["retryable"], false);
+        assert_eq!(cli_steps("max_certs")[0], "loadside certs");
     }
 }

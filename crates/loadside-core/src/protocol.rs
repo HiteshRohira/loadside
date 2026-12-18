@@ -35,6 +35,8 @@ pub enum ServerMessage {
 
 /// A user-facing error: a stable `code`, a readable `message`, an
 /// actionable `hint`, and the raw technical `detail` for the logs.
+/// `category` and `retryable` are derived from `code` (see
+/// [`crate::errors::code_meta`]) so scripts and agents can branch on them.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Failure {
     pub code: String,
@@ -43,11 +45,38 @@ pub struct Failure {
     pub hint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// `device` | `account` | `apple` | `app` | `network` | `github` | `loadside` | `input`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// (A boxed str keeps `Failure` small: it's the error type of most
+    /// daemon calls.)
+    pub category: Option<Box<str>>,
+    /// Whether running the same command again (after the hint, if any) is
+    /// likely to succeed. None = unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
 }
 
 impl Failure {
     pub fn new(code: &str, message: impl Into<String>) -> Self {
-        Self { code: code.into(), message: message.into(), hint: None, detail: None }
+        let meta = crate::errors::code_meta(code);
+        Self {
+            code: code.into(),
+            message: message.into(),
+            hint: None,
+            detail: None,
+            category: Some(meta.category.into()),
+            retryable: meta.retryable,
+        }
+    }
+    /// Fill `category` / `retryable` from the code when they're missing
+    /// (failures stored by an older version, or built by hand).
+    pub fn annotated(mut self) -> Self {
+        let meta = crate::errors::code_meta(&self.code);
+        self.category.get_or_insert_with(|| meta.category.into());
+        if self.retryable.is_none() {
+            self.retryable = meta.retryable;
+        }
+        self
     }
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
         self.hint = Some(hint.into());

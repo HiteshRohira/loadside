@@ -15,9 +15,19 @@ use loadside_core::{
 use serde_json::{Value, json};
 
 #[derive(Parser)]
-#[command(name = "loadside", version, about = "Sideload IPAs onto your iPhone/iPad with your Apple ID", propagate_version = true)]
+#[command(
+    name = "loadside",
+    version,
+    about = "Sideload IPAs onto your iPhone/iPad with your Apple ID",
+    propagate_version = true,
+    after_help = "Scripting / agents:\n  \
+        --json prints one JSON document on stdout, for failures too: {\"ok\": false, \"error\": {code, category, message, hint, detail, retryable, next_commands}, \"jobs\": [...]}.\n  \
+        Exit codes: 0 ok, 1 failed, 75 failed but retrying (after the hint) is likely to work, 2 bad arguments.\n  \
+        Progress goes to stderr: a bar on a terminal, one line per stage otherwise, nothing with --json.\n  \
+        Nothing prompts without a terminal: use `login --password-stdin` and answer 2FA with `loadside answer-2fa <CODE>`."
+)]
 struct Cli {
-    /// Print raw JSON instead of tables.
+    /// Print JSON instead of tables (errors too, on stdout)
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -66,13 +76,16 @@ enum Cmd {
         #[arg(long)]
         no_remember: bool,
         /// Read the password from stdin; 2FA is answered in the Loadside app
-        /// (or with `loadside answer-2fa`)
+        /// or with `loadside answer-2fa <CODE>` (from another shell)
         #[arg(long)]
         password_stdin: bool,
     },
-    /// Answer an open 2FA prompt with a code read from stdin
-    #[command(hide = true, name = "answer-2fa")]
-    Answer2fa,
+    /// Answer an open 2FA prompt (code as argument, or on stdin)
+    #[command(name = "answer-2fa")]
+    Answer2fa {
+        /// The 6-digit code (read from stdin if omitted)
+        code: Option<String>,
+    },
     /// Sign out and forget the saved password
     Logout,
     /// List developer teams, or select one
@@ -179,6 +192,9 @@ enum Cmd {
         /// Remove the saved GitHub token
         #[arg(long)]
         clear: bool,
+        /// Read the token from stdin instead of prompting
+        #[arg(long, conflicts_with = "clear")]
+        stdin: bool,
     },
     /// Re-sign and reinstall an app now (or all with --all)
     Refresh {
@@ -212,14 +228,18 @@ enum Cmd {
         #[arg(short = 'n', default_value_t = 100)]
         limit: usize,
         /// Keep streaming new lines
-        #[arg(short, long)]
+        #[arg(short, long, conflicts_with = "job")]
         follow: bool,
+        /// Only the lines logged while this job ran (see `loadside jobs`)
+        #[arg(long, value_name = "JOB_ID")]
+        job: Option<String>,
     },
     /// Show or change settings: `config`, `config KEY VALUE`
     Config { key: Option<String>, value: Option<String> },
     /// Forget the anisette machine identity (fixes some sign-in errors)
     ResetAnisette,
-    /// Check everything Loadside needs (account, device, Developer Mode, Wi-Fi sync)
+    /// Check everything Loadside needs (account, device, Developer Mode, Wi-Fi sync).
+    /// Exits 1 when something must be fixed first.
     Doctor,
     /// Turn on "Show this iPhone when on Wi-Fi" (USB), so it works over the same Wi-Fi
     WifiSync {
@@ -257,22 +277,129 @@ enum DaemonCmd {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let cli = Cli::parse();
+    let json = cli.json;
     if let Err(e) = run(cli).await {
-        match e.downcast_ref::<Failure>() {
-            Some(f) => {
-                eprintln!("error: {}", f.message);
-                if let Some(h) = &f.hint {
-                    eprintln!("  → {h}");
-                }
-            }
-            None => eprintln!("error: {e:#}"),
+        // Already printed in full (job failures, doctor) — just exit.
+        if let Some(r) = e.downcast_ref::<Reported>() {
+            std::process::exit(r.0);
         }
-        std::process::exit(1);
+        let f = failure_of(&e);
+        if json {
+            println!("{}", serde_json::to_string_pretty(&json!({ "ok": false, "error": failure_json(&f, None) })).unwrap_or_default());
+        } else {
+            eprint!("{}", render_failure(&f, None));
+        }
+        std::process::exit(exit_code(&f));
     }
+}
+
+/// The command failed and already printed why; exit with this code.
+#[derive(Debug)]
+struct Reported(i32);
+impl std::fmt::Display for Reported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "exit {}", self.0)
+    }
+}
+impl std::error::Error for Reported {}
+
+/// Any error as a [`Failure`]: the daemon's own, or one made from a CLI
+/// error (bad arguments, missing file, ...).
+fn failure_of(e: &anyhow::Error) -> Failure {
+    match e.chain().find_map(|c| c.downcast_ref::<Failure>()) {
+        Some(f) => f.clone().annotated(),
+        None => {
+            let text = format!("{e:#}");
+            // `daemon` subcommands tag errors as "[code] message".
+            match text.strip_prefix('[').and_then(|t| t.split_once("] ")) {
+                Some((code, msg)) if !code.is_empty() && code.chars().all(|c| c.is_ascii_lowercase() || c == '_') => {
+                    let mut f = Failure::new(code, msg);
+                    if f.category.as_deref() == Some("unknown") {
+                        f.category = Some("loadside".into());
+                    }
+                    f
+                }
+                _ => Failure::new("cli", text),
+            }
+        }
+    }
+}
+
+/// 75 (EX_TEMPFAIL) when retrying is likely to help, else 1.
+fn exit_code(f: &Failure) -> i32 {
+    if f.retryable == Some(true) { 75 } else { 1 }
+}
+
+/// Commands that help, with the job's log first when there is one.
+fn next_commands(f: &Failure, job_id: Option<&str>) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    if let Some(j) = job_id {
+        v.push(format!("loadside logs --job {j}"));
+    }
+    v.extend(loadside_core::errors::cli_steps(&f.code).iter().map(|s| s.to_string()));
+    v
+}
+
+fn failure_json(f: &Failure, job_id: Option<&str>) -> Value {
+    let mut v = json!(f);
+    v["next_commands"] = json!(next_commands(f, job_id));
+    v
+}
+
+fn retry_note(f: &Failure) -> &'static str {
+    match f.retryable {
+        Some(true) => "retrying is likely to help",
+        Some(false) => "retrying as is won't help",
+        None => "unknown whether retrying helps",
+    }
+}
+
+/// The text block printed for a failure: what failed, why (the underlying
+/// error), what to do, and commands to run.
+fn render_failure(f: &Failure, job_id: Option<&str>) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out, "error: {}", f.message);
+    let _ = writeln!(out, "  code:  {} ({}; {})", f.code, f.category.as_deref().unwrap_or("unknown"), retry_note(f));
+    if let Some(d) = f.detail.as_deref().map(str::trim).filter(|d| !d.is_empty() && *d != f.message) {
+        let d = loadside_core::errors::truncate_chars(d, 1500);
+        let mut lines = d.lines();
+        if let Some(first) = lines.next() {
+            let _ = writeln!(out, "  cause: {first}");
+        }
+        for l in lines {
+            let _ = writeln!(out, "         {l}");
+        }
+    }
+    if let Some(h) = &f.hint {
+        let _ = writeln!(out, "  next:  {h}");
+    }
+    for (i, c) in next_commands(f, job_id).iter().enumerate() {
+        let _ = writeln!(out, "  {}{c}", if i == 0 { "run:   $ " } else { "       $ " });
+    }
+    out
 }
 
 async fn call(c: &Client, method: &str, params: Value) -> Result<Value> {
     c.call(method, params).await.map_err(anyhow::Error::new)
+}
+
+fn stdin_is_terminal() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal()
+}
+
+/// Print `text`, or with --json `{"ok": true, ...extra}`.
+fn done(json_out: bool, text: &str, extra: Value) {
+    if json_out {
+        let mut v = json!({ "ok": true });
+        if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {
+            o.extend(e.clone());
+        }
+        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+    } else {
+        println!("{text}");
+    }
 }
 
 fn cli_for_action(a: &Value) -> Option<String> {
@@ -297,9 +424,20 @@ async fn pick_device(c: &Client, wanted: Option<String>, usb_only: bool) -> Resu
     let devs: Vec<Value> = devs.into_iter().filter(|d| !usb_only || d["connection"] == "usb").collect();
     match devs.as_slice() {
         [one] => Ok(one["udid"].as_str().unwrap_or("").to_string()),
-        [] if usb_only => bail!("No device on USB. Connect it with a cable and unlock it."),
-        [] => bail!("No device connected."),
-        _ => bail!("More than one device; pick one with -d <UDID>."),
+        [] if usb_only => Err(Failure::new("needs_usb", "No device on USB. This step only works over a cable.")
+            .with_hint("Connect it with a cable, unlock it and tap Trust.")
+            .into()),
+        [] => Err(Failure::new("device_not_found", "No device connected.").with_hint("Run `loadside doctor` to see why.").into()),
+        many => {
+            let list = many
+                .iter()
+                .map(|d| format!("{} ({})", d["udid"].as_str().unwrap_or(""), d["name"].as_str().unwrap_or("")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(Failure::new("choose_device", "More than one device is connected.")
+                .with_hint(format!("Pick one with -d <UDID>: {list}"))
+                .into())
+        }
     }
 }
 
@@ -339,8 +477,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Login { email, no_remember, password_stdin: true } => {
             let email = email.context("--email is required with --password-stdin")?;
-            use std::io::IsTerminal;
-            if std::io::stdin().is_terminal() {
+            if stdin_is_terminal() {
                 bail!("--password-stdin reads a pipe or file (it would echo a typed password). Run `loadside login` to type it instead.");
             }
             let mut password = String::new();
@@ -350,23 +487,41 @@ async fn run(cli: Cli) -> Result<()> {
             // being cancelled when no window is open.
             subscribe(&c).await?;
             let password = password.trim_end_matches(['\r', '\n']).to_string();
-            let v = call(&c, "login", json!({ "email": email.trim(), "password": password, "remember": !no_remember })).await?;
+            // Prompts (2FA) are explained on stderr; they're answered with
+            // `loadside answer-2fa` or in the app while this waits.
+            let fut = c.call("login", json!({ "email": email.trim(), "password": password, "remember": !no_remember }));
+            let v = with_prompts(&c, fut).await?;
             let name = v.pointer("/account/team_name").and_then(Value::as_str).unwrap_or("");
-            println!("✓ Signed in ({name})");
+            done(json_out, &format!("✓ Signed in ({name})"), json!({ "account": v.get("account"), "teams": v.get("teams") }));
         }
-        Cmd::Answer2fa => {
-            let mut code = String::new();
-            std::io::stdin().read_line(&mut code)?;
+        Cmd::Answer2fa { code } => {
+            let code = match code {
+                Some(c) => c,
+                None => {
+                    let mut line = String::new();
+                    std::io::stdin().read_line(&mut line)?;
+                    line
+                }
+            };
             let code: String = code.chars().filter(|ch| ch.is_ascii_digit()).collect();
             if code.is_empty() {
-                bail!("no code on stdin");
+                bail!("no code given (pass it as an argument or on stdin)");
             }
             let snap: Snapshot = serde_json::from_value(call(&c, "status", json!({})).await?)?;
-            let p = snap.prompts.iter().find(|p| p.kind == "two_factor").context("no 2FA prompt is open")?;
+            let Some(p) = snap.prompts.iter().find(|p| p.kind == "two_factor") else {
+                return Err(Failure::new("no_prompt", "No 2FA prompt is open.")
+                    .with_hint("A code can only be entered while a sign-in is waiting for one: start `loadside login --email <APPLE_ID> --password-stdin` (or an install that needs to sign in) first, then answer from another shell.")
+                    .into());
+            };
             call(&c, "respond", json!({ "prompt_id": p.id, "value": { "SubmitCode": code } })).await?;
-            println!("✓ Code sent");
+            done(json_out, "✓ Code sent", json!({}));
         }
         Cmd::Login { email, no_remember, password_stdin: false } => {
+            if !stdin_is_terminal() {
+                return Err(Failure::new("needs_terminal", "There's no terminal to type the password in.")
+                    .with_hint("Pipe it instead: `loadside login --email <APPLE_ID> --password-stdin < password-file`, then answer 2FA with `loadside answer-2fa <CODE>` from another shell.")
+                    .into());
+            }
             let email = match email {
                 Some(e) => e,
                 None => prompt_line("Apple ID email: ")?,
@@ -386,12 +541,12 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Logout => {
             call(&c, "logout", json!({})).await?;
-            println!("Signed out.");
+            done(json_out, "Signed out.", json!({}));
         }
         Cmd::Team { team_id } => match team_id {
             Some(id) => {
                 call(&c, "select_team", json!({ "team_id": id })).await?;
-                println!("Team selected.");
+                done(json_out, "Team selected.", json!({ "team_id": id }));
             }
             None => {
                 subscribe(&c).await?;
@@ -447,7 +602,7 @@ async fn run(cli: Cli) -> Result<()> {
             let v = call(&c, "setup_status", json!({ "force": true })).await?;
             if json_out {
                 print(&v);
-                return Ok(());
+                return if v["ready"].as_bool() == Some(true) { Ok(()) } else { Err(Reported(1).into()) };
             }
             let mut group = String::new();
             for chk in v["checks"].as_array().cloned().unwrap_or_default() {
@@ -483,17 +638,18 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("Ready to install.");
             } else {
                 println!("Fix the items marked → or ✗ above, then run `loadside doctor` again.");
+                return Err(Reported(1).into());
             }
         }
         Cmd::WifiSync { device } => {
             let udid = pick_device(&c, device, true).await?;
             call(&c, "enable_wifi_sync", json!({ "udid": udid })).await?;
-            println!("✓ Wi-Fi sync on. The device shows up over Wi-Fi while it's on the same network as this Mac.");
+            done(json_out, "✓ Wi-Fi sync on. The device shows up over Wi-Fi while it's on the same network as this Mac.", json!({ "udid": udid }));
         }
         Cmd::DevMode { device } => {
             let udid = pick_device(&c, device, true).await?;
             call(&c, "reveal_developer_mode", json!({ "udid": udid })).await?;
-            println!("✓ On the device: Settings → Privacy & Security → Developer Mode → On, then restart and confirm.");
+            done(json_out, "✓ On the device: Settings → Privacy & Security → Developer Mode → On, then restart and confirm.", json!({ "udid": udid }));
         }
         Cmd::Inspect { path } => {
             let staged = stage(&path)?;
@@ -643,11 +799,11 @@ async fn run(cli: Cli) -> Result<()> {
             let job = v["job_id"].as_str().unwrap_or("").to_string();
             if detach {
                 // The daemon sweeps leftovers it no longer needs.
-                println!("Queued job {job}");
+                done(json_out, &format!("Queued job {job}"), json!({ "job_ids": [job] }));
             } else {
-                let r = follow_job(&c, &job).await;
+                let r = follow_jobs(&c, std::slice::from_ref(&job), json_out).await;
                 unstage_unused(&c, &staged).await;
-                r?;
+                report_success(&c, &r?, json_out).await;
             }
         }
         Cmd::Apps => {
@@ -713,11 +869,7 @@ async fn run(cli: Cli) -> Result<()> {
                 params["asset_pattern"] = if a.trim().is_empty() { Value::Null } else { json!(a) };
             }
             call(&c, "set_app_github", params).await?;
-            if disconnect {
-                println!("Disconnected GitHub release tracking.");
-            } else {
-                println!("✓ GitHub release tracking updated.");
-            }
+            done(json_out, if disconnect { "Disconnected GitHub release tracking." } else { "✓ GitHub release tracking updated." }, json!({}));
         }
         Cmd::CheckUpdates { app_id } => {
             let v = call(&c, "check_updates", json!({ "app_id": app_id, "force": true })).await?;
@@ -746,23 +898,32 @@ async fn run(cli: Cli) -> Result<()> {
             let v = call(&c, "update_release", json!({ "app_id": app_id })).await?;
             let job = v["job_id"].as_str().unwrap_or("").to_string();
             if detach {
-                println!("Queued job {job}");
+                done(json_out, &format!("Queued job {job}"), json!({ "job_ids": [job] }));
             } else {
-                follow_job(&c, &job).await?;
+                let jobs = follow_jobs(&c, std::slice::from_ref(&job), json_out).await?;
+                report_success(&c, &jobs, json_out).await;
             }
         }
-        Cmd::GithubToken { clear } => {
+        Cmd::GithubToken { clear, stdin } => {
             if clear {
                 call(&c, "set_github_token", json!({ "token": Value::Null })).await?;
-                println!("Removed GitHub token from Keychain.");
+                done(json_out, "Removed GitHub token from Keychain.", json!({}));
             } else {
-                let tok = rpassword::prompt_password("GitHub personal access token: ")?;
+                let tok = if stdin {
+                    let mut t = String::new();
+                    std::io::stdin().read_line(&mut t)?;
+                    t
+                } else if stdin_is_terminal() {
+                    rpassword::prompt_password("GitHub personal access token: ")?
+                } else {
+                    bail!("no terminal to type the token in; pipe it with `loadside github-token --stdin < token-file`");
+                };
                 let tok = tok.trim().to_string();
                 if tok.is_empty() {
                     bail!("no token entered (use --clear to remove an existing token)");
                 }
                 call(&c, "set_github_token", json!({ "token": tok })).await?;
-                println!("✓ GitHub token saved in Keychain.");
+                done(json_out, "✓ GitHub token saved in Keychain.", json!({}));
             }
         }
         Cmd::Refresh { app_id, all, reinstall, detach } => {
@@ -776,23 +937,22 @@ async fn run(cli: Cli) -> Result<()> {
                 vec![call(&c, "refresh", json!({ "app_id": id, "reinstall": reinstall })).await?["job_id"].as_str().unwrap_or("").to_string()]
             };
             if jobs.is_empty() {
-                println!("Nothing to refresh (are the devices connected?).");
-            }
-            if detach {
-                for j in &jobs {
-                    println!("Queued job {j}");
-                }
-            } else if !jobs.is_empty() {
-                follow_jobs(&c, &jobs).await?;
+                done(json_out, "Nothing to refresh (are the devices connected?).", json!({ "job_ids": [] }));
+            } else if detach {
+                let text = jobs.iter().map(|j| format!("Queued job {j}")).collect::<Vec<_>>().join("\n");
+                done(json_out, &text, json!({ "job_ids": jobs }));
+            } else {
+                let finished = follow_jobs(&c, &jobs, json_out).await?;
+                report_success(&c, &finished, json_out).await;
             }
         }
         Cmd::Remove { app_id, uninstall } => {
             call(&c, "remove_app", json!({ "app_id": app_id, "uninstall": uninstall })).await?;
-            println!("Removed.");
+            done(json_out, "Removed.", json!({}));
         }
         Cmd::AutoRefresh { app_id, state } => {
             call(&c, "update_app", json!({ "app_id": app_id, "auto_refresh": state == "on" })).await?;
-            println!("Auto-refresh {state}.");
+            done(json_out, &format!("Auto-refresh {state}."), json!({}));
         }
         Cmd::AppIds => {
             subscribe(&c).await?;
@@ -825,7 +985,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::RevokeCert { serial } => {
             call(&c, "revoke_cert", json!({ "serial_number": serial })).await?;
-            println!("Revoked.");
+            done(json_out, "Revoked.", json!({}));
         }
         Cmd::Jobs => {
             let snap: Snapshot = serde_json::from_value(call(&c, "status", json!({})).await?)?;
@@ -835,14 +995,34 @@ async fn run(cli: Cli) -> Result<()> {
             }
             for j in snap.jobs.iter().rev() {
                 println!("{}  {:<9} {}  {}", j.id, format!("{:?}", j.status).to_lowercase(), j.title,
-                    j.error.as_ref().map(|e| e.message.clone()).unwrap_or_else(|| j.stage.clone()));
+                    j.error.as_ref().map(|e| format!("{} [{}]", e.message, e.code)).unwrap_or_else(|| j.stage.clone()));
             }
         }
-        Cmd::Logs { limit, follow } => {
+        Cmd::Logs { job: Some(job_id), limit, .. } => {
+            let snap: Snapshot = serde_json::from_value(call(&c, "status", json!({})).await?)?;
+            let Some(job) = snap.jobs.iter().find(|j| j.id == job_id) else {
+                return Err(Failure::new("not_found", format!("No job {job_id}."))
+                    .with_hint("The daemon keeps the most recent jobs since it started; see `loadside jobs`. Older lines are in `loadside logs -n 1000`.")
+                    .into());
+            };
+            let lines = job_log(&c, job, limit).await;
+            if json_out {
+                print(&json!(lines));
+            } else {
+                for l in &lines {
+                    println!("{}", fmt_log(l));
+                }
+            }
+        }
+        Cmd::Logs { limit, follow, job: None } => {
             if follow {
                 c.call("subscribe", json!({ "interactive": false })).await.map_err(anyhow::Error::new)?;
             }
             let v = call(&c, "logs", json!({ "limit": limit })).await?;
+            if json_out && !follow {
+                print(&v);
+                return Ok(());
+            }
             for l in v.as_array().cloned().unwrap_or_default() {
                 println!("{} {:>5} {}", fmt_ts(l["ts"].as_i64().unwrap_or(0)), l["level"].as_str().unwrap_or(""), l["message"].as_str().unwrap_or(""));
             }
@@ -865,7 +1045,7 @@ async fn run(cli: Cli) -> Result<()> {
         },
         Cmd::ResetAnisette => {
             call(&c, "reset_anisette", json!({})).await?;
-            println!("Machine identity reset. Sign in again with `loadside login`.");
+            done(json_out, "Machine identity reset. Sign in again with `loadside login`.", json!({}));
         }
         Cmd::Daemon { .. } => unreachable!(),
     }
@@ -897,6 +1077,35 @@ where
 }
 
 async fn answer_prompt(c: &Client, p: &Prompt) -> Result<()> {
+    // Without a terminal (an agent, a script, a pipe) nothing can be typed:
+    // explain how to answer instead of reading an empty line, which would
+    // cancel the sign-in.
+    if !stdin_is_terminal() {
+        match p.kind.as_str() {
+            "two_factor" => {
+                if let Some(e) = p.payload["lastError"].as_str().or(p.payload["last_error"].as_str()) {
+                    eprintln!("⚠ {e}");
+                }
+                let sms = p.payload["sms"].as_bool().unwrap_or(false);
+                eprintln!(
+                    "Apple needs a verification code ({}). Answer within 10 minutes from another shell:\n  loadside answer-2fa <CODE>\nor in the Loadside app. Waiting…",
+                    if sms { "sent by SMS" } else { "shown on your trusted Apple devices" }
+                );
+                return Ok(());
+            }
+            "max_certs" => {
+                eprintln!("Your account is at its development certificate limit, and there's no terminal to choose one to revoke, so this is cancelled.");
+                for cert in p.payload["certificates"].as_array().cloned().unwrap_or_default() {
+                    eprintln!("  {}  machine: {}{}", cert["serial_number"].as_str().unwrap_or(""), cert["machine_name"].as_str().unwrap_or("?"),
+                        if cert["ours"].as_bool() == Some(true) { " (Loadside)" } else { "" });
+                }
+                eprintln!("Revoke one with `loadside revoke-cert <SERIAL>` (apps signed with it stop launching until refreshed), then retry.");
+                c.call("respond", json!({ "prompt_id": p.id, "value": { "revoke": [] } })).await.map_err(anyhow::Error::new)?;
+                return Ok(());
+            }
+            _ => return Ok(()),
+        }
+    }
     let value = match p.kind.as_str() {
         "two_factor" => {
             if let Some(e) = p.payload["lastError"].as_str().or(p.payload["last_error"].as_str()) {
@@ -941,54 +1150,217 @@ async fn answer_prompt(c: &Client, p: &Prompt) -> Result<()> {
     Ok(())
 }
 
-async fn follow_job(c: &Client, job_id: &str) -> Result<()> {
-    follow_jobs(c, &[job_id.to_string()]).await
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum ProgressMode {
+    /// One redrawn line (`\r`) — only on a terminal.
+    Bar,
+    /// One line per stage change — logs, pipes, agents.
+    Lines,
+    /// Nothing (--json keeps stdout parseable and stderr quiet).
+    Quiet,
 }
 
-/// Follow several jobs on the one event stream the client has, reporting
-/// each as it finishes; fails if any of them failed.
-async fn follow_jobs(c: &Client, job_ids: &[String]) -> Result<()> {
+fn progress_mode(json_out: bool) -> ProgressMode {
+    use std::io::IsTerminal;
+    if json_out {
+        ProgressMode::Quiet
+    } else if std::io::stderr().is_terminal() {
+        ProgressMode::Bar
+    } else {
+        ProgressMode::Lines
+    }
+}
+
+/// A job that ended badly, with the stage it was in when it did.
+struct FailedJob {
+    job: JobInfo,
+    failure: Failure,
+    stage: String,
+    progress: f32,
+}
+
+/// Follow jobs on the client's event stream until all finish. Returns the
+/// finished jobs; if any failed, prints a full report (cause, next steps,
+/// the job's log lines) and returns [`Reported`].
+async fn follow_jobs(c: &Client, job_ids: &[String], json_out: bool) -> Result<Vec<JobInfo>> {
+    let mode = progress_mode(json_out);
     let mut rx = c.take_events().await.context("no event stream")?;
     let mut pending: std::collections::HashSet<&str> = job_ids.iter().map(String::as_str).collect();
     let mut last_len = 0;
     let mut current: Option<String> = None;
-    let mut failures = Vec::new();
+    let mut last_stage: std::collections::HashMap<String, (String, f32)> = Default::default();
+    let mut printed: std::collections::HashMap<String, String> = Default::default();
+    let mut finished = Vec::new();
+    let mut failed: Vec<FailedJob> = Vec::new();
     while !pending.is_empty() {
-        let Some(ev) = rx.recv().await else { bail!("lost connection to loadsided") };
+        let Some(ev) = rx.recv().await else {
+            return Err(Failure::new("daemon_gone", "Lost the connection to loadsided while the job was running.")
+                .with_hint(format!("The job may still finish; check with `loadside jobs`. Job(s): {}", job_ids.join(", ")))
+                .into());
+        };
         match ev {
             Event::Prompt { prompt } => {
-                eprintln!();
+                if mode == ProgressMode::Bar && last_len > 0 {
+                    eprintln!();
+                    last_len = 0;
+                }
                 answer_prompt(c, &prompt).await?;
             }
             Event::Job { job } if pending.contains(job.id.as_str()) => {
-                // Another job's progress starts on a fresh line.
-                if current.as_deref() != Some(job.id.as_str()) {
-                    if current.is_some() && last_len > 0 {
-                        eprintln!();
-                    }
-                    current = Some(job.id.clone());
-                    last_len = 0;
+                let done = matches!(job.status, JobStatus::Succeeded | JobStatus::Failed | JobStatus::Cancelled);
+                if !done {
+                    last_stage.insert(job.id.clone(), (job.stage.clone(), job.progress));
                 }
-                if render_job(&job, &mut last_len) {
+                match mode {
+                    ProgressMode::Bar => {
+                        // Another job's progress starts on a fresh line.
+                        if current.as_deref() != Some(job.id.as_str()) {
+                            if current.is_some() && last_len > 0 {
+                                eprintln!();
+                            }
+                            current = Some(job.id.clone());
+                            last_len = 0;
+                        }
+                        render_bar(&job, &mut last_len);
+                        if done {
+                            current = None;
+                            last_len = 0;
+                        }
+                    }
+                    ProgressMode::Lines => {
+                        if printed.get(&job.id) != Some(&job.stage) {
+                            eprintln!("[{:>3.0}%] {}: {}", job.progress * 100.0, job.title, job.stage);
+                            printed.insert(job.id.clone(), job.stage.clone());
+                        }
+                    }
+                    ProgressMode::Quiet => {}
+                }
+                if done {
                     pending.remove(job.id.as_str());
-                    current = None;
-                    last_len = 0;
-                    if let Err(e) = finish_job(&job) {
-                        failures.push(format!("{e:#}"));
+                    match job.status {
+                        JobStatus::Succeeded => finished.push(job),
+                        _ => {
+                            let failure = match job.status {
+                                JobStatus::Cancelled => Failure::new("cancelled", "The job was cancelled."),
+                                _ => job.error.clone().unwrap_or_else(|| Failure::new("unknown", "The job failed without an error message.")),
+                            }
+                            .annotated();
+                            let (stage, progress) = last_stage.get(&job.id).cloned().unwrap_or_else(|| (job.stage.clone(), job.progress));
+                            failed.push(FailedJob { job, failure, stage, progress });
+                        }
                     }
                 }
             }
             _ => {}
         }
     }
-    match failures.len() {
-        0 => Ok(()),
-        1 => bail!("{}", failures[0]),
-        n => bail!("{n} jobs failed:\n{}", failures.join("\n")),
+    if failed.is_empty() {
+        return Ok(finished);
+    }
+    report_failures(c, &failed, &finished, json_out).await;
+    // Retryable only if every failure is.
+    let code = if failed.iter().all(|f| f.failure.retryable == Some(true)) { 75 } else { 1 };
+    Err(Reported(code).into())
+}
+
+async fn report_failures(c: &Client, failed: &[FailedJob], finished: &[JobInfo], json_out: bool) {
+    let mut logs = Vec::new();
+    for f in failed {
+        logs.push(job_log(c, &f.job, 40).await);
+    }
+    if json_out {
+        let jobs: Vec<Value> = failed
+            .iter()
+            .zip(&logs)
+            .map(|(f, log)| {
+                json!({
+                    "job": f.job,
+                    "failed_stage": f.stage,
+                    "failed_at_progress": f.progress,
+                    "error": failure_json(&f.failure, Some(&f.job.id)),
+                    "log": log,
+                })
+            })
+            .collect();
+        let first = &failed[0];
+        let v = json!({
+            "ok": false,
+            "error": failure_json(&first.failure, Some(&first.job.id)),
+            "jobs": jobs,
+            "succeeded": finished,
+        });
+        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+        return;
+    }
+    for j in finished {
+        eprintln!("✓ {}", j.title);
+    }
+    for (f, log) in failed.iter().zip(&logs) {
+        for w in &f.job.warnings {
+            eprintln!("⚠ {w}");
+        }
+        eprintln!("✗ {} failed during \"{}\" ({:.0}%), job {}", f.job.title, f.stage, f.progress * 100.0, f.job.id);
+        eprint!("{}", render_failure(&f.failure, Some(&f.job.id)));
+        if !log.is_empty() {
+            eprintln!("  log (while job {} ran):", f.job.id);
+            for l in log.iter().rev().take(25).collect::<Vec<_>>().into_iter().rev() {
+                eprintln!("    {}", fmt_log(l));
+            }
+        }
     }
 }
 
-fn render_job(j: &JobInfo, last_len: &mut usize) -> bool {
+/// The daemon's log lines from while `job` ran (the queue runs one job at a
+/// time, so the time window is the job; device events are included too,
+/// which is the point: "Device disconnected" explains a lot).
+async fn job_log(c: &Client, job: &JobInfo, limit: usize) -> Vec<loadside_core::protocol::LogLine> {
+    let Ok(v) = call(c, "logs", json!({ "limit": 1000 })).await else { return Vec::new() };
+    let lines: Vec<loadside_core::protocol::LogLine> = serde_json::from_value(v).unwrap_or_default();
+    let end = job.finished_at.unwrap_or_else(loadside_core::now) + 1;
+    let mut picked: Vec<_> = lines.into_iter().filter(|l| l.ts >= job.created_at && l.ts <= end).collect();
+    if picked.len() > limit {
+        picked.drain(..picked.len() - limit);
+    }
+    picked
+}
+
+fn fmt_log(l: &loadside_core::protocol::LogLine) -> String {
+    format!("{} {:>5} {}", fmt_ts(l.ts), l.level, l.message)
+}
+
+/// After jobs succeed: what got installed and as what. The bundle ID is
+/// rewritten (team suffix), which matters when another copy exists.
+async fn report_success(c: &Client, jobs: &[JobInfo], json_out: bool) {
+    let apps: Vec<AppRecord> = match call(c, "apps", json!({})).await {
+        Ok(v) => serde_json::from_value(v).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    let touched: Vec<&AppRecord> = jobs.iter().filter_map(|j| j.app_id.as_deref()).filter_map(|id| apps.iter().find(|a| a.id == id)).collect();
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&json!({ "ok": true, "jobs": jobs, "apps": touched })).unwrap_or_default());
+        return;
+    }
+    for j in jobs {
+        for w in &j.warnings {
+            eprintln!("⚠ {w}");
+        }
+        if let Some(o) = &j.output_path {
+            println!("✓ Signed IPA written to {o}");
+        }
+        println!("✓ {}", j.title);
+        let Some(a) = j.app_id.as_deref().and_then(|id| apps.iter().find(|a| a.id == id)) else { continue };
+        let until = a.expires_at.map(|e| format!(", valid until {}", fmt_date(e))).unwrap_or_default();
+        println!("  {} {} on {} as {} (app id {}){until}", a.name, a.version.clone().unwrap_or_default(), a.device_name, a.bundle_id, a.id);
+        if !a.original_bundle_id.is_empty() && a.original_bundle_id != a.bundle_id {
+            println!(
+                "  note: signed as {} instead of {}, so it is a separate app from any copy installed by Xcode or another tool; App Group IDs (group.*) were rewritten to match.",
+                a.bundle_id, a.original_bundle_id
+            );
+        }
+    }
+}
+
+fn render_bar(j: &JobInfo, last_len: &mut usize) {
     let done = matches!(j.status, JobStatus::Succeeded | JobStatus::Failed | JobStatus::Cancelled);
     let width = 24;
     let filled = ((j.progress.clamp(0.0, 1.0)) * width as f32) as usize;
@@ -999,24 +1371,6 @@ fn render_job(j: &JobInfo, last_len: &mut usize) -> bool {
     let _ = std::io::stderr().flush();
     if done {
         eprintln!();
-    }
-    done
-}
-
-fn finish_job(j: &JobInfo) -> Result<()> {
-    for w in &j.warnings {
-        eprintln!("⚠ {w}");
-    }
-    match j.status {
-        JobStatus::Succeeded => {
-            if let Some(o) = &j.output_path {
-                println!("✓ Signed IPA written to {o}");
-            }
-            println!("✓ {}", j.title);
-            Ok(())
-        }
-        JobStatus::Cancelled => bail!("cancelled"),
-        _ => Err(anyhow::Error::new(j.error.clone().unwrap_or_else(|| Failure::new("unknown", "job failed")))),
     }
 }
 
@@ -1076,6 +1430,10 @@ fn fmt_ts(ts: i64) -> String {
     chrono::DateTime::from_timestamp(ts, 0).map(|d| d.with_timezone(&chrono::Local).format("%m-%d %H:%M:%S").to_string()).unwrap_or_default()
 }
 
+fn fmt_date(ts: i64) -> String {
+    chrono::DateTime::from_timestamp(ts, 0).map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default()
+}
+
 fn rel(ts: i64) -> String {
     let d = ts - loadside_core::now();
     let (past, a) = (d < 0, d.unsigned_abs());
@@ -1109,7 +1467,9 @@ async fn connect() -> Result<Client> {
             return Ok(c);
         }
     }
-    bail!("loadsided isn't running and couldn't be started. Try `loadside daemon install`.")
+    Err(Failure::new("daemon_unavailable", "loadsided (the background service) isn't running and couldn't be started.")
+        .with_hint(format!("Run `loadside daemon install`, or see {}.", paths::log_dir().join("loadsided.log").display()))
+        .into())
 }
 
 fn sibling_daemon() -> Result<PathBuf> {
@@ -1288,4 +1648,59 @@ async fn daemon_cmd(cmd: &DaemonCmd) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn job_failure_text_says_what_why_and_what_next() {
+        let mut f = loadside_core::errors::classify("installation failed: device socket io failed", None, None);
+        f.detail = Some("installation failed: device socket io failed: Broken pipe (os error 32)".into());
+        let t = render_failure(&f, Some("8798243f"));
+        assert!(t.starts_with("error: The connection to the device dropped during installation."), "{t}");
+        assert!(t.contains("code:  device_disconnected (device; retrying is likely to help)"), "{t}");
+        assert!(t.contains("cause: installation failed: device socket io failed: Broken pipe"), "{t}");
+        assert!(t.contains("next:  Wi-Fi connections drop"), "{t}");
+        assert!(t.contains("run:   $ loadside logs --job 8798243f"), "{t}");
+        assert!(t.contains("$ loadside devices"), "{t}");
+        assert!(!t.contains("Activity → Logs"), "{t}");
+        assert_eq!(exit_code(&f), 75);
+    }
+
+    #[test]
+    fn json_failure_carries_structured_fields() {
+        let f = Failure::new("max_certs", "Limit reached.").with_hint("Revoke one.");
+        let v = failure_json(&f, Some("abc"));
+        assert_eq!(v["code"], "max_certs");
+        assert_eq!(v["category"], "apple");
+        assert_eq!(v["retryable"], false);
+        assert_eq!(v["hint"], "Revoke one.");
+        assert_eq!(v["next_commands"][0], "loadside logs --job abc");
+        assert_eq!(v["next_commands"][1], "loadside certs");
+        assert_eq!(exit_code(&f), 1);
+    }
+
+    #[test]
+    fn plain_cli_errors_become_failures() {
+        let f = failure_of(&anyhow::anyhow!("give an .ipa path or --github <owner/repo>"));
+        assert_eq!(f.code, "cli");
+        assert_eq!(f.category.as_deref(), Some("input"));
+        assert_eq!(exit_code(&f), 1);
+        // A daemon failure wrapped in context is still found.
+        let e = anyhow::Error::new(Failure::new("device_locked", "Locked.")).context("installing");
+        assert_eq!(failure_of(&e).code, "device_locked");
+        // "[code] message" errors from `daemon` subcommands keep their code.
+        let f2 = failure_of(&anyhow::anyhow!("[login_item_disabled] macOS blocked the background service."));
+        assert_eq!(f2.code, "login_item_disabled");
+        assert_eq!(f2.message, "macOS blocked the background service.");
+        // Messages that are their own detail aren't repeated as the cause.
+        assert!(!render_failure(&f, None).contains("cause:"));
+    }
+
+    #[test]
+    fn progress_is_quiet_with_json() {
+        assert_eq!(progress_mode(true), ProgressMode::Quiet);
+    }
 }

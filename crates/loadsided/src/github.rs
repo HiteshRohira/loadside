@@ -1043,7 +1043,8 @@ impl Engine {
             Err(fl) => {
                 let transient = matches!(
                     fl.code.as_str(),
-                    "not_on_device" | "device_not_found" | "device_locked" | "timeout" | "needs_2fa" | "needs_login" | "network"
+                    "not_on_device" | "device_not_found" | "device_locked" | "device_disconnected" | "device_timeout" | "device_unreachable"
+                        | "timeout" | "needs_2fa" | "needs_login" | "network"
                 );
                 if transient && fl.code != "not_on_device" {
                     let tx = self.check_tx.clone();

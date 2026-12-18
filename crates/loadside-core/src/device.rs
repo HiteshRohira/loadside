@@ -442,7 +442,7 @@ pub async fn provider_for(udid: &str) -> Result<DynamicUsbmuxdProvider> {
 }
 
 fn is_transient_describe_error(code: &str) -> bool {
-    matches!(code, "network" | "timeout" | "device_not_found" | "unknown")
+    matches!(code, "network" | "timeout" | "device_not_found" | "device_disconnected" | "device_timeout" | "unknown")
 }
 
 /// Read name / model / iOS version / Developer Mode over lockdown.

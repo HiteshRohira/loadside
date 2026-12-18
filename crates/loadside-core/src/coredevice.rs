@@ -58,28 +58,82 @@ async fn devicectl(args: &[&str], timeout: Duration) -> Result<Value> {
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     match json {
         Some(v) if v.pointer("/info/outcome").and_then(Value::as_str) == Some("success") => Ok(v),
-        Some(v) => bail!("{}", error_text(&v).unwrap_or(stderr)),
+        Some(v) => bail!("{}", failure_text(&v, &stderr)),
         None if output.status.success() => bail!("devicectl returned no output"),
         None => bail!("devicectl failed: {stderr}"),
     }
 }
 
-fn error_text(v: &Value) -> Option<String> {
-    let e = v.get("error")?;
+/// devicectl's error, with every underlying error it carries, plus whatever
+/// it printed on stderr that the JSON didn't already say. The generic top
+/// error ("Failed to install the app on the device.") is useless alone; the
+/// reason is usually one or two `NSUnderlyingError` levels down.
+fn failure_text(v: &Value, stderr: &str) -> String {
+    let mut text = error_text(v).unwrap_or_default();
+    let extra: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && *l != "--" && !text.contains(l.trim_start_matches("ERROR: ")))
+        .collect();
+    if !extra.is_empty() {
+        let joined = crate::errors::truncate_chars(&extra.join(" / "), 1500);
+        text = if text.is_empty() { joined } else { format!("{text} [devicectl: {joined}]") };
+    }
+    if text.is_empty() { "devicectl failed without an error message".into() } else { text }
+}
+
+/// NSError fields we show: description, reason, suggestion, and
+/// `(domain code)`. MobileDevice codes are also shown in hex (0xE80000xx),
+/// the form Apple's docs and forums use.
+fn describe_nserror(e: &Value) -> Option<String> {
     let ui = e.get("userInfo");
     let s = |k: &str| {
         ui.and_then(|u| u.get(k))
             .and_then(|x| x.get("string").or(Some(x)))
             .and_then(Value::as_str)
-            .map(str::to_string)
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
     };
-    let desc = s("NSLocalizedDescription");
-    let reason = s("NSLocalizedFailureReason").or_else(|| s("NSLocalizedRecoverySuggestion"));
-    match (desc, reason) {
-        (Some(d), Some(r)) => Some(format!("{d} {r}")),
-        (Some(d), None) => Some(d),
-        (None, r) => r.or_else(|| Some(e.to_string())),
+    let mut parts: Vec<String> = Vec::new();
+    for k in ["NSLocalizedDescription", "NSLocalizedFailureReason", "NSLocalizedRecoverySuggestion", "NSDebugDescription"] {
+        if let Some(t) = s(k).filter(|t| !parts.iter().any(|p| p.contains(t))) {
+            parts.push(t);
+        }
     }
+    let domain = e.get("domain").and_then(Value::as_str);
+    let code = e.get("code").and_then(Value::as_i64);
+    if let (Some(d), Some(c)) = (domain, code) {
+        if !(0..=0xFFFF).contains(&c) {
+            parts.push(format!("({d} {c} / 0x{:08X})", c as i32 as u32));
+        } else {
+            parts.push(format!("({d} {c})"));
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// The NSError chain: the error itself, then each `NSUnderlyingError`
+/// (devicectl nests them as `{"error": {...}}`), at most 6 levels.
+fn error_chain(top: &Value) -> Vec<&Value> {
+    let mut out = Vec::new();
+    let mut cur = Some(top);
+    while let Some(e) = cur {
+        if out.len() >= 6 {
+            break;
+        }
+        out.push(e);
+        cur = e.pointer("/userInfo/NSUnderlyingError").map(|u| u.get("error").unwrap_or(u)).filter(|u| u.is_object());
+    }
+    out
+}
+
+fn error_text(v: &Value) -> Option<String> {
+    let e = v.get("error")?;
+    let parts: Vec<String> = error_chain(e).into_iter().filter_map(describe_nserror).collect();
+    if parts.is_empty() {
+        return Some(e.to_string());
+    }
+    Some(parts.join(" ← caused by: "))
 }
 
 /// Map one `devicectl list devices` entry to a [`DeviceInfo`] if it's a paired,
@@ -228,5 +282,38 @@ mod tests {
             }}
         });
         assert_eq!(error_text(&v).as_deref(), Some("The device is locked. Unlock it and try again."));
+    }
+
+    #[test]
+    fn error_text_walks_underlying_errors_and_keeps_stderr() {
+        // The shape devicectl writes for a failed install: a generic top-level
+        // error with the real reason nested under NSUnderlyingError.
+        let v = serde_json::json!({
+            "info": {"outcome": "failed"},
+            "error": {
+                "code": 3002, "domain": "com.apple.dt.CoreDeviceError",
+                "userInfo": {
+                    "NSLocalizedDescription": {"string": "Failed to install the app on the device."},
+                    "NSUnderlyingError": {"error": {
+                        "code": -402653154, "domain": "com.apple.dt.MobileDeviceErrorCode",
+                        "userInfo": {
+                            "NSLocalizedDescription": {"string": "The device is locked."},
+                            "NSLocalizedRecoverySuggestion": {"string": "Unlock the device and try again."}
+                        }
+                    }}
+                }
+            }
+        });
+        let t = error_text(&v).unwrap();
+        assert!(t.starts_with("Failed to install the app on the device. (com.apple.dt.CoreDeviceError 3002) ← caused by: The device is locked."), "{t}");
+        assert!(t.contains("0xE800001E"), "{t}");
+        // The classifier now sees the real reason.
+        assert_eq!(crate::errors::classify(&t, None, None).code, "device_locked");
+
+        // stderr lines the JSON didn't carry are appended; repeats are not.
+        let full = failure_text(&v, "ERROR: Failed to install the app on the device.\n--\nNSURL = file:///tmp/X.app");
+        assert!(full.ends_with("[devicectl: NSURL = file:///tmp/X.app]"), "{full}");
+        // No JSON error at all: stderr alone.
+        assert_eq!(failure_text(&serde_json::json!({}), "boom"), "boom");
     }
 }
