@@ -26,6 +26,11 @@ const LC_LOAD_UPWARD_DYLIB: u32 = 0x8000_0023;
 const LC_RPATH: u32 = 0x8000_001c;
 const LC_ENCRYPTION_INFO: u32 = 0x21;
 const LC_ENCRYPTION_INFO_64: u32 = 0x2c;
+const LC_CODE_SIGNATURE: u32 = 0x1d;
+const CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xfade_0cc0;
+const CSMAGIC_EMBEDDED_ENTITLEMENTS: u32 = 0xfade_7171;
+/// Entitlements are a few KB; refuse anything absurd.
+const MAX_ENTITLEMENTS: usize = 1 << 20;
 
 fn is_dylib_load(cmd: u32) -> bool {
     matches!(cmd, LC_LOAD_DYLIB | LC_LOAD_WEAK_DYLIB | LC_REEXPORT_DYLIB | LC_LAZY_LOAD_DYLIB | LC_LOAD_UPWARD_DYLIB)
@@ -289,6 +294,63 @@ fn union(lists: Vec<Vec<String>>) -> Vec<String> {
     out
 }
 
+/// The XML entitlements embedded in one slice's code signature, if any.
+fn slice_entitlements(d: &[u8], h: &Header) -> Result<Option<plist::Dictionary>> {
+    for (off, cmd, size) in commands(d, h)? {
+        if cmd != LC_CODE_SIGNATURE || size < 16 {
+            continue;
+        }
+        let data_off = h.base.checked_add(le32(d, off + 8)? as usize).context("signature offset overflow")?;
+        let data_size = le32(d, off + 12)? as usize;
+        let end = data_off.checked_add(data_size).filter(|e| *e <= h.limit).context("signature out of bounds")?;
+        let sig = &d[data_off..end];
+        if be32(sig, 0)? != CSMAGIC_EMBEDDED_SIGNATURE {
+            return Ok(None);
+        }
+        let count = be32(sig, 8)? as usize;
+        if count > 64 {
+            bail!("implausible code signature blob count");
+        }
+        for i in 0..count {
+            let blob_off = be32(sig, 12 + i * 8 + 4)? as usize;
+            if be32(sig, blob_off)? != CSMAGIC_EMBEDDED_ENTITLEMENTS {
+                continue;
+            }
+            let len = be32(sig, blob_off + 4)? as usize;
+            if !(8..=MAX_ENTITLEMENTS).contains(&len) {
+                bail!("implausible entitlements size");
+            }
+            let xml = get(sig, blob_off + 8, len - 8)?;
+            let v = plist::Value::from_reader_xml(xml).context("entitlements aren't a valid plist")?;
+            return Ok(v.into_dictionary());
+        }
+        return Ok(None);
+    }
+    Ok(None)
+}
+
+/// Entitlements from the binary's embedded code signature (first slice
+/// that has them). None for unsigned binaries or ones signed without any.
+pub fn entitlements(d: &[u8]) -> Result<Option<plist::Dictionary>> {
+    for h in slice_headers(d)? {
+        if let Some(e) = slice_entitlements(d, &h)? {
+            return Ok(Some(e));
+        }
+    }
+    Ok(None)
+}
+
+/// The app groups (`com.apple.security.application-groups`) a binary was
+/// signed with. None when it carries no entitlements at all.
+pub fn app_groups(d: &[u8]) -> Result<Option<Vec<String>>> {
+    Ok(entitlements(d)?.map(|e| {
+        e.get("com.apple.security.application-groups")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_string().map(str::to_string)).collect())
+            .unwrap_or_default()
+    }))
+}
+
 /// Dylib load paths across all slices (first slice's order first).
 pub fn load_paths(d: &[u8]) -> Result<Vec<String>> {
     let lists = slice_headers(d)?.iter().map(|h| slice_strings(d, h, is_dylib_load)).collect::<Result<Vec<_>>>()?;
@@ -442,6 +504,28 @@ mod tests {
     /// A fat (arm64 + x86_64) binary with header padding, like real app binaries.
     fn test_binary() -> Vec<u8> {
         compile(&["-arch", "arm64", "-arch", "x86_64", "-Wl,-headerpad,0x400"])
+    }
+
+    #[test]
+    fn reads_app_groups_from_the_code_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("t");
+        std::fs::write(&bin, test_binary()).unwrap();
+        // Unsigned (well, linker-signed without entitlements): no groups known.
+        assert!(app_groups(&std::fs::read(&bin).unwrap()).unwrap().is_none_or(|g| g.is_empty()));
+        let ents = dir.path().join("e.plist");
+        std::fs::write(&ents, r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>com.apple.security.application-groups</key><array><string>group.com.example.demo</string></array></dict></plist>"#).unwrap();
+        let st = std::process::Command::new("codesign")
+            .args(["-f", "-s", "-", "--entitlements"])
+            .arg(&ents)
+            .arg(&bin)
+            .status()
+            .expect("codesign");
+        assert!(st.success());
+        let d = std::fs::read(&bin).unwrap();
+        assert_eq!(app_groups(&d).unwrap(), Some(vec!["group.com.example.demo".to_string()]));
     }
 
     #[test]

@@ -64,6 +64,24 @@ extension Store {
         return groups.sorted { ($0.main.expiresAt ?? .max) < ($1.main.expiresAt ?? .max) }
     }
 
+    /// How the free-account App ID budget works (tooltips and footers).
+    static let appIdBudgetHelp = "Free Apple IDs can have 10 App IDs at a time, and Apple deletes each one 7 days after it's created. A new app uses one, plus one for each widget or other extension. Refreshing reuses an app's App IDs while they last; once they've expired, the next refresh registers them again. So each app uses its App IDs about once a week."
+
+    /// What the next refresh of `app` does with its App IDs, if known.
+    func renewal(for app: AppRecord) -> AppIdRenewal? {
+        appIds?.renewals?.first { $0.appId == app.id }
+    }
+
+    /// "Nuvio's next refresh (in 3 days) registers 2 App IDs again." for each
+    /// tracked app whose App IDs run out before its next refresh.
+    var upcomingRenewalNotes: [String] {
+        (appIds?.renewals ?? []).filter { !$0.reregister.isEmpty }.map { r in
+            let n = r.reregister.count
+            let when = r.nextRefreshAt.map { " (\(Fmt.rel($0)))" } ?? ""
+            return "\(r.name)'s next refresh\(when) registers \(n) App ID\(n == 1 ? "" : "s") again."
+        }
+    }
+
     /// Free app slots on the device Loadside knows about. Apps installed by
     /// other tools can't be counted reliably (an App ID outlives the app by
     /// up to 7 days), so they aren't; the budget tooltip says so.

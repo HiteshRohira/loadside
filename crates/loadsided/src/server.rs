@@ -212,6 +212,12 @@ async fn dispatch(engine: &Arc<Engine>, method: &str, p: Value) -> Result<Value,
             let needed = info.app_ids_needed(&opts);
             Ok(json!({ "info": info, "app_ids_needed": needed }))
         }
+        "plan" => {
+            let path = PathBuf::from(s(&p, "path")?);
+            let opts: loadside_core::state::InstallOptions = serde_json::from_value(p.get("options").cloned().unwrap_or(json!({})))
+                .map_err(|e| Failure::new("bad_request", format!("invalid options: {e}")))?;
+            engine.plan(&path, &opts).await
+        }
         "install" => {
             let params: InstallParams = serde_json::from_value(p).map_err(|e| Failure::new("bad_request", e.to_string()))?;
             if params.path.is_empty() {

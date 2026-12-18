@@ -96,7 +96,7 @@ struct AccountSettings: View {
                         }
                     } footer: {
                         if a.isFree != false {
-                            Footnote("Free accounts: apps last 7 days, 3 sideloaded apps per device, 10 new App IDs per 7 days.")
+                            Footnote("Free accounts: apps last 7 days, 3 sideloaded apps per device, 10 App IDs at a time (each lasts 7 days).")
                         }
                     }
                     appIds
@@ -131,9 +131,9 @@ struct AccountSettings: View {
                     .tint(avail == 0 ? .red : avail < 3 ? .orange : .green)
                 }
                 ForEach(store.appIdGroups) { g in
-                    appIdRow(g.main, title: g.main.name, subtitle: g.tracked != nil ? "Refreshed by Loadside" : store.account?.isFree == true ? "Not refreshed by Loadside" : g.main.identifier, isExtension: false)
+                    appIdRow(g.main, title: g.main.name, subtitle: g.tracked.map { renewalNote($0, g.main) } ?? (store.account?.isFree == true ? "Not refreshed by Loadside" : g.main.identifier), isExtension: false)
                     ForEach(g.extensions) { e in
-                        appIdRow(e, title: ExtensionName.friendly(e.name), subtitle: "Part of \(g.main.name), uses its own App ID", isExtension: true)
+                        appIdRow(e, title: ExtensionName.friendly(e.name), subtitle: "Part of \(g.main.name), uses its own App ID" + (g.tracked.map { " · " + renewalNote($0, e, short: true) } ?? ""), isExtension: true)
                     }
                 }
             } else {
@@ -147,9 +147,20 @@ struct AccountSettings: View {
             }
         } footer: {
             if store.account?.isFree != false {
-                Footnote("Every new app uses one, and so does each of its widgets and other extensions. Refreshing an app you already have uses none. They free up 7 days after they're created.")
+                Footnote("Every new app uses one, and so does each of its widgets and other extensions. They free up 7 days after they're created. Refreshes reuse an app's App IDs until then; the first refresh after that registers them again.")
             }
         }
+    }
+
+    /// Whether the tracked app's next refresh reuses this App ID or has to register it again.
+    private func renewalNote(_ app: AppRecord, _ a: AppIdSummary, short: Bool = false) -> String {
+        let prefix = short ? "" : "Refreshed by Loadside · "
+        guard store.account?.isFree != false, let r = store.renewal(for: app) else { return short ? "refreshed by Loadside" : "Refreshed by Loadside" }
+        if r.reregister.contains(a.identifier) {
+            let when = r.nextRefreshAt.map { " (\(Fmt.rel($0)))" } ?? ""
+            return prefix + "next refresh\(when) registers it again"
+        }
+        return prefix + "next refresh reuses it"
     }
 
     private func appIdRow(_ a: AppIdSummary, title: String, subtitle: String, isExtension: Bool) -> some View {

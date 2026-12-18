@@ -56,6 +56,8 @@ loadside devices
 loadside inspect App.ipa
 loadside install App.ipa [--bundle-id x] [--name "My App"] [--extensions register|reuse|strip] \
                          [--inject tweak.deb --inject libellekit.dylib] [--file-sharing] [--export out.ipa]
+loadside install --github owner/repo [--exact-bundle-id] [--dry-run]
+loadside track <id> owner/repo | check-updates | update <id> | auto-refresh <id> on|off
 loadside apps | refresh <id> | refresh --all | remove <id> --uninstall
 loadside app-ids | certs | revoke-cert <serial>
 loadside doctor                                   # setup checklist
@@ -63,6 +65,16 @@ loadside wifi-sync                                # turn on Wi-Fi sync (USB)
 loadside dev-mode                                 # show the Developer Mode switch on the device
 loadside logs -f | config [key value] | daemon status|install|restart
 ```
+
+### App IDs on a free account
+
+A free team can hold 10 App IDs, and Apple deletes each one 7 days after it was created. Installing an app uses one, plus one per widget or other extension. A refresh reuses an app's App IDs while they still exist, so it's free inside that window. Once they've expired, the next refresh has to register them again and takes slots like a new app would. With the default schedule (refresh 3 days before the app expires) that's every other refresh, so in practice each app costs its App IDs about once a week.
+
+Before an install or refresh registers anything, Loadside compares what it needs with what's free and stops with a clear message (and a suggestion) if it wouldn't fit. `loadside install … --dry-run` shows the cost without signing anything. `loadside app-ids` and `loadside status` show which tracked apps' next refresh will register App IDs again, and when.
+
+### Exact bundle IDs
+
+By default Loadside signs an app as `<bundle id>.<TEAMID>`, so it installs next to any copy from Xcode or the App Store. With `--exact-bundle-id` it keeps the app's own bundle IDs (extensions too) and its own App Groups as named. App IDs and groups your team already has (for example ones Xcode registered when you built the app) are reused, so the install costs no new App IDs, and it replaces the Xcode-installed copy in place, keeping its data. The setting is stored with the app, so refreshes, updates and auto-refresh keep using it. It only works for bundle IDs your team owns. If Apple refuses an ID or group, or the profile lacks the app's group, the install stops with an error; it never falls back to suffixed IDs.
 
 ### Scripts and agents
 
@@ -77,8 +89,8 @@ If the device drops off mid-install, Loadside waits up to 30 s for it to come ba
 ## What's better than Sideloadly
 
 - **Errors with fixes.** Apple, installd and lockdown errors are mapped to a plain message plus what to do (for example the free 3-app limit, 10 App IDs/week, certificate limit, a locked device, a missing Trust, an encrypted IPA). Raw details are still a click away.
-- **Free-account budget, always visible.** The Install sheet, home screen and menu bar show how many new apps you can still add this week and how many of the 3 per-device slots are free (refreshes don't count).
-- **Free-account details.** Shows App IDs left this week and when each frees up, shows how many IDs an IPA needs before you install it, and offers "Strip extensions" when you're short.
+- **Free-account budget, always visible.** The Install sheet, home screen and menu bar show how many App IDs are left and how many of the 3 per-device slots are free. Refreshes reuse an app's App IDs while they last, and Loadside tells you which upcoming refreshes will have to register them again.
+- **Free-account details.** Shows App IDs left this week and when each frees up, shows how many IDs an IPA needs before you install it, and offers "Strip extensions" when you're short. Installs and refreshes check the cost first and stop before registering anything that wouldn't fit.
 - **Unattended auto-refresh.** Event-driven: it triggers the moment a device attaches over USB or Wi-Fi, plus a periodic check. It backs off after failures, skips apps you deleted from the phone, and sends a notification on success or failure.
 - **Keeps the original IPA** in its library, so refresh works even if you delete the download.
 - **Extension handling:** register all, reuse the main profile, or strip. It fixes extensions whose bundle IDs don't share the app's prefix instead of failing.

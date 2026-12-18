@@ -475,6 +475,71 @@ pub struct Prepared {
     pub app_dir: PathBuf,
     pub info: IpaInfo,
     pub warnings: Vec<String>,
+    /// With `exact_bundle_id`: the app groups the app and its extensions
+    /// were built with, to reuse as named. Empty otherwise.
+    pub app_groups: Vec<String>,
+}
+
+/// The bundle IDs the signer will register App IDs for (or reuse), in the
+/// order it signs them: the app, then each extension when extensions get
+/// their own App IDs. `info` is the prepared app (custom bundle ID and
+/// extension fix-ups already applied).
+pub fn signed_bundle_ids(info: &IpaInfo, opts: &InstallOptions, team_id: &str) -> Vec<String> {
+    let main = if opts.exact_bundle_id { info.bundle_id.clone() } else { format!("{}.{team_id}", info.bundle_id) };
+    let mut ids = vec![main.clone()];
+    if opts.extensions == ExtensionsMode::RegisterAll {
+        for b in info.sub_bundles.iter().filter(|b| b.kind == "extension") {
+            // Same mapping isideload applies: the app's prefix is replaced.
+            if let Some(rest) = b.bundle_id.strip_prefix(&info.bundle_id) {
+                ids.push(format!("{main}{rest}"));
+            }
+        }
+    }
+    ids
+}
+
+/// App groups declared by the app and its extensions: from their code
+/// signatures' entitlements, else (unsigned builds) from `group.` values in
+/// their Info.plist files.
+fn declared_app_groups(app_dir: &Path) -> Vec<String> {
+    let mut bundles = vec![app_dir.to_path_buf()];
+    if let Ok(rd) = std::fs::read_dir(app_dir.join("PlugIns")) {
+        let mut exts: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "appex")).collect();
+        exts.sort();
+        bundles.extend(exts);
+    }
+    let mut from_signature: Option<Vec<String>> = None;
+    let mut from_plists: Vec<String> = Vec::new();
+    let add = |list: &mut Vec<String>, g: String| {
+        if !list.contains(&g) {
+            list.push(g);
+        }
+    };
+    for b in &bundles {
+        let Ok(info) = read_plist_untrusted(&b.join("Info.plist")) else { continue };
+        fn walk(v: &plist::Value, out: &mut Vec<String>) {
+            match v {
+                plist::Value::String(s) if s.starts_with("group.") => out.push(s.clone()),
+                plist::Value::Array(a) => a.iter().for_each(|v| walk(v, out)),
+                plist::Value::Dictionary(d) => d.values().for_each(|v| walk(v, out)),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        info.values().for_each(|v| walk(v, &mut found));
+        for g in found {
+            add(&mut from_plists, g);
+        }
+        let Some(exe) = plist_str(&info, "CFBundleExecutable").filter(|e| valid_file_name(e)) else { continue };
+        let Ok(bytes) = std::fs::read(b.join(&exe)) else { continue };
+        if let Ok(Some(groups)) = macho::app_groups(&bytes) {
+            let list = from_signature.get_or_insert_with(Vec::new);
+            for g in groups {
+                add(list, g);
+            }
+        }
+    }
+    from_signature.unwrap_or(from_plists)
 }
 
 /// Extract `src` (an .ipa or .app) into `work` and apply `opts`.
@@ -633,8 +698,23 @@ pub fn prepare(src: &Path, work: &Path, opts: &InstallOptions) -> Result<Prepare
             .into());
     }
 
+    let mut app_groups = Vec::new();
+    if opts.exact_bundle_id {
+        if receives_signing_key(&app_dir, &final_id) {
+            return Err(Failure::new("exact_bundle_id_unsupported", "AltStore, SideStore, StikStore and LiveContainer can't keep their own bundle ID.")
+                .with_hint("They refresh themselves with the team-suffixed ID Loadside gives them. Install without --exact-bundle-id.")
+                .into());
+        }
+        app_groups = declared_app_groups(&app_dir);
+        if app_groups.iter().any(|g| !valid_bundle_id(g)) {
+            return Err(Failure::new("invalid_app_group", format!("The app declares an invalid app group ({}).", app_groups.join(", ")))
+                .with_hint("Fix the app group in the app's entitlements and rebuild it, or install without --exact-bundle-id.")
+                .into());
+        }
+    }
+
     let info = inspect_app_dir(&app_dir)?;
-    Ok(Prepared { app_dir, info, warnings })
+    Ok(Prepared { app_dir, info, warnings, app_groups })
 }
 
 /// Every bundle under `root` (the app, extensions, frameworks, anything
@@ -1044,6 +1124,44 @@ mod tests {
         let strip = InstallOptions { extensions: ExtensionsMode::Strip, ..Default::default() };
         let p2 = prepare(&ipa, &dir.path().join("work2"), &strip).unwrap();
         assert!(p2.info.sub_bundles.is_empty());
+        assert_eq!(signed_bundle_ids(&p2.info, &strip, "TEAM"), vec!["com.example.demo.TEAM"]);
+    }
+
+    #[test]
+    fn signed_ids_follow_the_suffix_and_exact_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ipa = fake_ipa(dir.path());
+        let suffixed = InstallOptions::default();
+        let p = prepare(&ipa, &dir.path().join("w1"), &suffixed).unwrap();
+        assert_eq!(signed_bundle_ids(&p.info, &suffixed, "TEAM"), vec!["com.example.demo.TEAM", "com.example.demo.TEAM.widget"]);
+        assert!(p.app_groups.is_empty());
+
+        let exact = InstallOptions { exact_bundle_id: true, ..Default::default() };
+        let p = prepare(&ipa, &dir.path().join("w2"), &exact).unwrap();
+        assert_eq!(signed_bundle_ids(&p.info, &exact, "TEAM"), vec!["com.example.demo", "com.example.demo.widget"]);
+
+        let reuse = InstallOptions { exact_bundle_id: true, extensions: ExtensionsMode::ReuseMain, ..Default::default() };
+        assert_eq!(signed_bundle_ids(&p.info, &reuse, "TEAM"), vec!["com.example.demo"]);
+    }
+
+    #[test]
+    fn exact_mode_reads_app_groups_from_plists_of_unsigned_builds() {
+        let dir = tempfile::tempdir().unwrap();
+        let ipa = fake_ipa(dir.path());
+        // Put a group name in the app's Info.plist, like expo-widgets does.
+        let work = dir.path().join("unpacked");
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&ipa).unwrap()).unwrap();
+        extract_zip(&mut zip, &work).unwrap();
+        let app = work.join("Payload/Demo.app");
+        let mut info = read_plist(&app.join("Info.plist")).unwrap();
+        info.insert("AppGroup".into(), plist::Value::String("group.com.example.demo".into()));
+        write_plist(&app.join("Info.plist"), &info).unwrap();
+        let ipa2 = dir.path().join("Demo2.ipa");
+        package(&app, &ipa2).unwrap();
+
+        let exact = InstallOptions { exact_bundle_id: true, ..Default::default() };
+        let p = prepare(&ipa2, &dir.path().join("w"), &exact).unwrap();
+        assert_eq!(p.app_groups, vec!["group.com.example.demo"]);
     }
 
     fn zip_with(dir: &Path, build: impl FnOnce(&mut zip::ZipWriter<std::fs::File>)) -> PathBuf {

@@ -9,7 +9,7 @@ use isideload::{
     dev::developer_session::DevicesApi,
     sideload::{
         SideloaderBuilder, TeamSelection,
-        builder::{ExtensionsBehavior, ExtensionsBehaviorSelection, MaxCertsBehavior},
+        builder::{ExactBundleIds, ExtensionsBehavior, ExtensionsBehaviorSelection, MaxCertsBehavior},
     },
     util::callbacks::{ExtensionsBehaviorCallbackBox, MaxCertsCallbackBox},
 };
@@ -21,7 +21,8 @@ use crate::{
     device,
     errors::RcExt,
     ipa, paths, profile,
-    state::{ExtensionsMode, InstallOptions},
+    protocol::Failure,
+    state::{AppIdUse, ExtensionsMode, InstallOptions},
 };
 
 /// (stage, fraction 0..=1)
@@ -51,6 +52,8 @@ pub struct Request<'a> {
     /// For refreshes: the bundle ID the installed app has. Signing must
     /// produce exactly this, or we'd install a second copy instead.
     pub expect_bundle_id: Option<&'a str>,
+    /// Unattended (scheduled) run: failures say Loadside will retry.
+    pub background: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +70,122 @@ pub struct Outcome {
     /// The account and team that actually signed it.
     pub email: String,
     pub team_id: String,
+    /// The App IDs it's signed with (app first, then extensions).
+    pub app_ids: Vec<AppIdUse>,
+    /// The ones this run had to register (each took a free-account slot).
+    pub new_app_ids: Vec<String>,
+    /// The account's App ID list after signing, for the budget view.
+    pub app_id_list: Option<account::AppIdList>,
+}
+
+/// What signing will cost in App IDs, checked before anything is registered.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct AppIdPlan {
+    /// Every App ID the signer needs (app first, then extensions).
+    pub needed: Vec<String>,
+    /// The ones the team already has: reused, free.
+    pub reused: Vec<String>,
+    /// The ones it will register, each taking a slot.
+    pub new: Vec<String>,
+    pub available: Option<i64>,
+    pub max: Option<u64>,
+    /// When the next slot frees up (earliest expiry on the account).
+    pub next_free_at: Option<i64>,
+    /// Not exact mode, but the team has App IDs for the app's own bundle IDs
+    /// (registered by Xcode, say): `--exact-bundle-id` would reuse these.
+    pub exact_would_reuse: Vec<String>,
+    /// How many new App IDs `--exact-bundle-id` would need instead.
+    pub exact_would_need: Option<usize>,
+}
+
+impl AppIdPlan {
+    pub fn fits(&self) -> bool {
+        self.available.is_none_or(|a| self.new.len() as i64 <= a.max(0))
+    }
+
+    /// One line for the job log / CLI.
+    pub fn summary(&self) -> String {
+        let avail = match (self.available, self.max) {
+            (Some(a), Some(m)) => format!("{a} of {m} available"),
+            (Some(a), None) => format!("{a} available"),
+            _ => "availability unknown".into(),
+        };
+        if self.new.is_empty() {
+            format!("App IDs: reuses {} already on the account, needs 0 new ({avail})", self.needed.len())
+        } else {
+            format!(
+                "App IDs: needs {} new ({}){} ({avail})",
+                self.new.len(),
+                self.new.join(", "),
+                if self.reused.is_empty() { String::new() } else { format!(", reuses {}", self.reused.len()) }
+            )
+        }
+    }
+
+    /// The failure for a plan that doesn't fit, with what to do instead.
+    pub fn failure(&self, refresh: bool, background: bool) -> Failure {
+        let n = self.new.len();
+        let avail = self.available.unwrap_or(0).max(0);
+        let what = if refresh { "This refresh" } else { "This install" };
+        let msg = format!(
+            "{what} needs {n} new App ID{} ({}), but the account has {avail} free.",
+            if n == 1 { "" } else { "s" },
+            self.new.join(", ")
+        );
+        let mut hint: Vec<String> = Vec::new();
+        if refresh {
+            hint.push("Its App IDs expired (Apple deletes them 7 days after they were created), so they have to be registered again.".into());
+        }
+        if let Some(t) = self.next_free_at {
+            hint.push(format!("The next App ID frees up at {}.", crate::fmt_local(t)));
+        }
+        if !refresh && !self.exact_would_reuse.is_empty() {
+            if let Some(k) = self.exact_would_need.filter(|k| (*k as i64) <= avail) {
+                hint.push(format!(
+                    "Your team already has App IDs for the app's own bundle IDs ({}). Install with --exact-bundle-id to reuse them ({k} new needed).",
+                    self.exact_would_reuse.join(", ")
+                ));
+            }
+        }
+        // Stripping extensions leaves just the app's own App ID to find.
+        let app_only = usize::from(self.new.first() == self.needed.first());
+        if self.needed.len() > 1 && (app_only as i64) <= avail {
+            hint.push(format!(
+                "Leaving extensions out (--extensions strip) needs {}.",
+                if app_only == 0 { "no new App IDs" } else { "only 1 new App ID" }
+            ));
+        }
+        if refresh && background {
+            hint.push("Loadside retries on its own; it works again once enough App IDs have expired.".into());
+        }
+        Failure::new("app_id_limit", msg).with_hint(hint.join(" "))
+    }
+}
+
+/// Compare what signing needs with what the account has.
+pub fn plan_app_ids(info: &ipa::IpaInfo, opts: &InstallOptions, team_id: &str, list: &account::AppIdList, now: i64) -> AppIdPlan {
+    let have = |id: &str| list.app_ids.iter().any(|a| a.identifier == id);
+    let needed = ipa::signed_bundle_ids(info, opts, team_id);
+    let (reused, new): (Vec<String>, Vec<String>) = needed.iter().cloned().partition(|id| have(id));
+    let (exact_would_reuse, exact_would_need) = if opts.exact_bundle_id {
+        (Vec::new(), None)
+    } else {
+        let exact = InstallOptions { exact_bundle_id: true, ..opts.clone() };
+        let ids = ipa::signed_bundle_ids(info, &exact, team_id);
+        let reuse: Vec<String> = ids.iter().filter(|id| have(id)).cloned().collect();
+        let need = ids.len() - reuse.len();
+        (reuse, Some(need))
+    };
+    AppIdPlan {
+        needed,
+        reused,
+        new,
+        available: list.available_quantity,
+        max: list.max_quantity,
+        next_free_at: list.app_ids.iter().filter_map(|a| a.expires_at).filter(|e| *e > now).min(),
+        exact_would_reuse,
+        exact_would_need,
+    }
 }
 
 /// Removes the scratch directory however we leave.
@@ -109,6 +228,23 @@ pub async fn run(
         tracing::warn!("{w}");
     }
 
+    // Preflight: what this costs in App IDs, before anything is registered.
+    progress("Checking App IDs", 0.05);
+    let list = account::list_app_ids(session).await.context("listing the account's App IDs")?;
+    let plan = plan_app_ids(&prepared.info, req.options, &session.team.team_id, &list, crate::now());
+    info!("{}", plan.summary());
+    progress(&plan.summary(), 0.06);
+    if !plan.fits() {
+        return Err(plan.failure(req.expect_bundle_id.is_some(), req.background).into());
+    }
+    if req.options.exact_bundle_id {
+        info!(
+            "Exact bundle IDs: signing as {}{}",
+            plan.needed.join(", "),
+            if prepared.app_groups.is_empty() { String::new() } else { format!(" with app group(s) {}", prepared.app_groups.join(", ")) }
+        );
+    }
+
     // Device registration (needed so the profile includes this device).
     if let Some(t) = req.device {
         progress("Registering device", 0.08);
@@ -143,6 +279,7 @@ pub async fn run(
     .max_certs_behavior(max_certs)
     .extensions_behavior(ExtensionsBehaviorSelection::Fixed(ext))
     .delete_app_after_install(false)
+    .exact_bundle_ids(req.options.exact_bundle_id.then(|| ExactBundleIds { app_groups: prepared.app_groups.clone() }))
     .build();
 
     let p2 = progress.clone();
@@ -177,7 +314,68 @@ pub async fn run(
             .into());
         }
     }
-    let expires_at = profile::parse_file(&signed.join("embedded.mobileprovision")).ok().and_then(|p| p.expires_at);
+    if final_info.bundle_id != plan.needed[0] {
+        return Err(Failure::new(
+            "bundle_id_mismatch",
+            format!("Signing produced {} instead of {}.", final_info.bundle_id, plan.needed[0]),
+        )
+        .with_hint("Nothing was installed. Run `loadside logs` and report this.")
+        .into());
+    }
+    let main_profile = profile::parse_file(&signed.join("embedded.mobileprovision")).ok();
+    // Exact mode keeps the app's own group names, so the profile must grant
+    // every one, or the app and its extensions would silently lose access
+    // to their shared data.
+    if req.options.exact_bundle_id && !prepared.app_groups.is_empty() {
+        let granted = main_profile.as_ref().map(|p| p.app_groups.clone()).unwrap_or_default();
+        let missing: Vec<&String> = prepared.app_groups.iter().filter(|g| !granted.contains(g)).collect();
+        if !missing.is_empty() {
+            return Err(Failure::new(
+                "app_group_missing",
+                format!(
+                    "Apple's profile for {} doesn't include the app group {}.",
+                    final_info.bundle_id,
+                    missing.iter().map(|g| g.as_str()).collect::<Vec<_>>().join(", ")
+                ),
+            )
+            .with_hint(format!(
+                "The profile grants {}. Nothing was installed. Check that the group belongs to this team (build the app once in Xcode with this Apple ID), or install without --exact-bundle-id.",
+                if granted.is_empty() { "no app groups".to_string() } else { granted.join(", ") }
+            ))
+            .into());
+        }
+    }
+    let expires_at = main_profile.and_then(|p| p.expires_at);
+
+    // The new App IDs' expiry is only known once they exist.
+    let list_after = if plan.new.is_empty() {
+        Some(list)
+    } else {
+        match account::list_app_ids(session).await {
+            Ok(l) => Some(l),
+            Err(e) => {
+                warn!("Couldn't list App IDs after signing: {e:#}");
+                None
+            }
+        }
+    };
+    if !plan.new.is_empty() {
+        let left = list_after.as_ref().and_then(|l| l.available_quantity).map(|a| format!(" {a} left.")).unwrap_or_default();
+        warnings.push(format!(
+            "Registered {} new App ID{} ({}).{left}",
+            plan.new.len(),
+            if plan.new.len() == 1 { "" } else { "s" },
+            plan.new.join(", ")
+        ));
+    }
+    let app_ids: Vec<AppIdUse> = plan
+        .needed
+        .iter()
+        .map(|id| AppIdUse {
+            identifier: id.clone(),
+            expires_at: list_after.as_ref().and_then(|l| l.app_ids.iter().find(|a| &a.identifier == id)).and_then(|a| a.expires_at),
+        })
+        .collect();
 
     let exported = match req.export_to {
         Some(out) => {
@@ -253,7 +451,32 @@ pub async fn run(
         warnings,
         email: session.email.clone(),
         team_id: session.team.team_id.clone(),
+        app_ids,
+        new_app_ids: plan.new,
+        app_id_list: list_after,
     })
+}
+
+/// What an install would do, without signing or registering anything.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Plan {
+    pub info: ipa::IpaInfo,
+    pub app_ids: AppIdPlan,
+    /// Exact mode: the app groups that would be reused as named.
+    pub app_groups: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Prepare `source` with `options` and check its App ID cost (read-only on
+/// the account).
+pub async fn plan(session: &mut Session, source: &Path, options: &InstallOptions) -> Result<Plan> {
+    let work = WorkDir(paths::work_dir().join(uuid::Uuid::new_v4().to_string()));
+    std::fs::create_dir_all(&work.0)?;
+    let (src, w, opts) = (source.to_path_buf(), work.0.clone(), options.clone());
+    let prepared = tokio::task::spawn_blocking(move || ipa::prepare(&src, &w, &opts)).await??;
+    let list = account::list_app_ids(session).await.context("listing the account's App IDs")?;
+    let app_ids = plan_app_ids(&prepared.info, options, &session.team.team_id, &list, crate::now());
+    Ok(Plan { info: prepared.info, app_ids, app_groups: prepared.app_groups, warnings: prepared.warnings })
 }
 
 /// How long to wait for a device that dropped mid-install to come back.
@@ -297,6 +520,61 @@ mod tests {
                 if n < fail_times { anyhow::bail!("not back yet") } else { Ok(device::Conn::CoreDevice("UDID".into())) }
             })
         })
+    }
+
+    fn outpost() -> ipa::IpaInfo {
+        ipa::IpaInfo {
+            name: "Outpost".into(),
+            bundle_id: "com.x.outpost".into(),
+            version: None,
+            build: None,
+            minimum_os: None,
+            executable: "Outpost".into(),
+            sub_bundles: vec![ipa::SubBundle { name: "Share".into(), bundle_id: "com.x.outpost.share".into(), kind: "extension".into() }],
+            restricts_devices: false,
+            encrypted: Some(false),
+            size_bytes: 0,
+        }
+    }
+
+    fn list(ids: &[&str], available: i64) -> account::AppIdList {
+        account::AppIdList {
+            app_ids: ids
+                .iter()
+                .enumerate()
+                .map(|(n, id)| account::AppIdSummary { app_id_id: n.to_string(), identifier: id.to_string(), name: id.to_string(), expires_at: Some(500 + n as i64) })
+                .collect(),
+            max_quantity: Some(10),
+            available_quantity: Some(available),
+        }
+    }
+
+    #[test]
+    fn preflight_counts_new_app_ids_and_points_at_exact_mode() {
+        let l = list(&["com.x.outpost", "com.x.outpost.share"], 0);
+        // Suffixed: both would be new, and none are free.
+        let p = plan_app_ids(&outpost(), &InstallOptions::default(), "TEAM", &l, 100);
+        assert_eq!(p.new, vec!["com.x.outpost.TEAM", "com.x.outpost.TEAM.share"]);
+        assert!(!p.fits());
+        assert_eq!(p.exact_would_reuse.len(), 2);
+        assert_eq!(p.exact_would_need, Some(0));
+        let f = p.failure(false, false);
+        assert_eq!(f.code, "app_id_limit");
+        assert!(f.hint.as_deref().unwrap().contains("--exact-bundle-id"));
+        assert_eq!(p.next_free_at, Some(500));
+
+        // Exact: reuses both, costs nothing.
+        let exact = InstallOptions { exact_bundle_id: true, ..Default::default() };
+        let p = plan_app_ids(&outpost(), &exact, "TEAM", &l, 100);
+        assert!(p.new.is_empty() && p.fits());
+        assert_eq!(p.reused, vec!["com.x.outpost", "com.x.outpost.share"]);
+
+        // A refresh whose App IDs expired: no exact-mode advice (it'd be a second copy).
+        let p = plan_app_ids(&outpost(), &InstallOptions::default(), "TEAM", &list(&["com.x.outpost"], 1), 100);
+        assert_eq!(p.new.len(), 2);
+        let f = p.failure(true, true);
+        assert!(!f.hint.as_deref().unwrap().contains("--exact-bundle-id"));
+        assert!(f.hint.as_deref().unwrap().contains("retries"));
     }
 
     #[tokio::test(start_paused = true)]

@@ -189,12 +189,15 @@ struct InstallSheet: View {
         var identifier: String
     }
 
-    private func neededIdentifiers(_ i: IpaInfo) -> [NeededId] {
+    private func neededIdentifiers(_ i: IpaInfo, exact: Bool? = nil) -> [NeededId] {
+        let exact = exact ?? options.exactBundleId
         let team = store.account?.teamId ?? ""
         let custom = options.bundleId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let base = custom.isEmpty ? i.bundleId : custom
-        let registered = { (id: String) in "\(base).\(team)" + id.dropFirst(base.count) }
-        var ids = [NeededId(label: options.displayName ?? i.name, isExtension: false, identifier: "\(base).\(team)")]
+        // Exact mode signs the app's own IDs; otherwise the team ID goes after the app's part.
+        let main = exact ? base : "\(base).\(team)"
+        let registered = { (id: String) in main + id.dropFirst(base.count) }
+        var ids = [NeededId(label: options.displayName ?? i.name, isExtension: false, identifier: main)]
         guard options.extensions == .registerAll else { return ids }
         var used = [base]
         for ext in i.subBundles where ext.kind == "extension" {
@@ -224,7 +227,8 @@ struct InstallSheet: View {
         guard store.account?.isFree == true, !deviceUdid.isEmpty, let i = inspect?.info else { return false }
         // An update keeps its final bundle ID (custom ID or the app's, plus the team).
         let custom = options.bundleId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let finalId = "\(custom.isEmpty ? i.bundleId : custom).\(store.account?.teamId ?? "")"
+        let base = custom.isEmpty ? i.bundleId : custom
+        let finalId = options.exactBundleId ? base : "\(base).\(store.account?.teamId ?? "")"
         let others = store.activeApps(on: deviceUdid).filter { $0.bundleId != finalId }
         return others.count >= Store.freeSlotsPerDevice
     }
@@ -294,10 +298,21 @@ struct InstallSheet: View {
                             Text("Its \(extensionNoun(allExt, plural: allExt.count > 1)) share \(appName)'s App ID, so some may not work.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
+                        // The team already has the app's own IDs (Xcode registered them): reuse those.
+                        if !options.exactBundleId, !missing.isEmpty {
+                            let exactMissing = neededIdentifiers(i, exact: true).filter { !registered.contains($0.identifier) }
+                            if exactMissing.count < missing.count {
+                                Text("Your team already has App IDs for \(i.bundleId) (from Xcode, for example). Keeping the app's own bundle ID reuses them and uses \(exactMissing.isEmpty ? "none" : "\(exactMissing.count)"); it replaces that copy and keeps its data.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Button("Keep the App's Own Bundle ID") { options.exactBundleId = true }
+                                    .controlSize(.small)
+                            }
+                        }
                     }
                 }
             }
-            .help("Free Apple IDs get 10 App IDs per 7 days. Every new app uses one, and so does each of its widgets and other extensions. Refreshing an installed app uses none.")
+            .help(Store.appIdBudgetHelp)
         }
     }
 
@@ -325,6 +340,17 @@ struct InstallSheet: View {
                         Text("Bundle ID").foregroundStyle(.secondary)
                         TextField(inspect?.info.bundleId ?? "", text: Binding(get: { options.bundleId ?? "" }, set: { options.bundleId = $0.isEmpty ? nil : $0 }))
                             .textFieldStyle(.roundedBorder)
+                    }
+                    GridRow(alignment: .top) {
+                        Text("")
+                        VStack(alignment: .leading, spacing: 4) {
+                            Toggle("Keep the app's own bundle ID", isOn: $options.exactBundleId)
+                            Text(options.exactBundleId
+                                 ? "Signs it as is, with its own App Group, reusing App IDs your team already has (Xcode's, say). Replaces a copy Xcode installed and keeps its data. Only works for apps your team owns."
+                                 : "Off: Loadside adds your team ID, so it installs next to any copy from Xcode or the App Store.")
+                                .font(.caption).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                     if (inspect?.info.extensionCount ?? 0) > 0 {
                         GridRow(alignment: .top) {
@@ -369,6 +395,7 @@ struct InstallSheet: View {
         var changed: [String] = []
         if options.displayName != nil { changed.append("name") }
         if options.bundleId != nil { changed.append("bundle ID") }
+        if options.exactBundleId { changed.append("own bundle ID") }
         if options.extensions != .registerAll { changed.append("extensions") }
         if !options.inject.isEmpty { changed.append("\(options.inject.count) tweak\(options.inject.count == 1 ? "" : "s")") }
         if !options.autoRefresh { changed.append("no auto-refresh") }

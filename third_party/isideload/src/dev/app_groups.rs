@@ -95,6 +95,36 @@ pub trait AppGroupsApi {
         Ok(())
     }
 
+    /// Loadside patch: assign several groups in one request (AltSign sends
+    /// `applicationGroups` as an array), so the App ID ends up with all of
+    /// them however Apple treats repeated single assignments.
+    async fn assign_app_groups(
+        &mut self,
+        team: &DeveloperTeam,
+        app_groups: &[AppGroup],
+        app_id: &AppId,
+        device_type: impl Into<Option<DeveloperDeviceType>> + Send,
+    ) -> Result<(), Report> {
+        let groups: Vec<plist::Value> = app_groups
+            .iter()
+            .map(|g| plist::Value::String(g.application_group.clone()))
+            .collect();
+        let mut body = plist::Dictionary::new();
+        body.insert("teamId".into(), plist::Value::String(team.team_id.clone()));
+        body.insert("applicationGroups".into(), plist::Value::Array(groups));
+        body.insert("appIdId".into(), plist::Value::String(app_id.app_id_id.clone()));
+
+        self.developer_session()
+            .send_dev_request_no_response(
+                &dev_url("assignApplicationGroupToAppId", device_type),
+                body,
+            )
+            .await
+            .context("Failed to assign developer app groups")?;
+
+        Ok(())
+    }
+
     async fn ensure_app_group(
         &mut self,
         team: &DeveloperTeam,

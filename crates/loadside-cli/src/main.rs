@@ -113,8 +113,18 @@ enum Cmd {
         /// Device UDID (defaults to the only connected device)
         #[arg(short, long)]
         device: Option<String>,
+        /// Sign as this bundle ID (the team ID is appended unless --exact-bundle-id)
         #[arg(long)]
         bundle_id: Option<String>,
+        /// Keep the app's own bundle IDs (no ".TEAMID" suffix) and its own app
+        /// groups, reusing App IDs the team already has (e.g. ones Xcode
+        /// registered). Replaces a copy Xcode installed, keeping its data.
+        /// Remembered for refreshes and updates.
+        #[arg(long, visible_alias = "keep-bundle-id")]
+        exact_bundle_id: bool,
+        /// Only show what it would cost in App IDs; sign and install nothing
+        #[arg(long, conflicts_with_all = ["detach", "export", "no_install"])]
+        dry_run: bool,
         /// Home screen name
         #[arg(long)]
         name: Option<String>,
@@ -215,7 +225,8 @@ enum Cmd {
     },
     /// Turn auto-refresh on/off for an app
     AutoRefresh { app_id: String, #[arg(value_parser = ["on", "off"])] state: String },
-    /// App IDs on your account (free accounts: 10 per 7 days)
+    /// App IDs on your account (free accounts: 10 at a time, each lasting
+    /// 7 days), and which tracked apps' next refresh registers them again
     AppIds,
     /// Development certificates on your account
     Certs,
@@ -468,11 +479,20 @@ async fn run(cli: Cli) -> Result<()> {
             }
             println!("Devices:  {}", if snap.devices.is_empty() { "none connected".to_string() } else { snap.devices.iter().map(|d| format!("{} [{}]", d.name, d.connection)).collect::<Vec<_>>().join(", ") });
             println!("Apps:     {}", snap.apps.len());
+            if let Some(b) = &snap.app_id_budget {
+                if let (Some(a), Some(m)) = (b.available, b.max) {
+                    let next = b.next_free_at.map(|t| format!(", next frees up {}", rel(t))).unwrap_or_default();
+                    println!("App IDs:  {a} of {m} available (as of {}{next})", rel(b.checked_at));
+                }
+            }
             println!("Auto-refresh: {} (when < {}h left){}", if snap.config.auto_refresh { "on" } else { "off" }, snap.config.refresh_threshold_hours,
                 snap.next_check_at.map(|t| format!(", next check {}", rel(t))).unwrap_or_default());
             let running: Vec<_> = snap.jobs.iter().filter(|j| matches!(j.status, JobStatus::Queued | JobStatus::Running)).collect();
             for j in running {
                 println!("Job:      {} — {} {:.0}%", j.title, j.stage, j.progress * 100.0);
+            }
+            if snap.account.as_ref().and_then(|a| a.is_free) != Some(false) {
+                print_renewals(&snap.app_id_renewals);
             }
         }
         Cmd::Login { email, no_remember, password_stdin: true } => {
@@ -683,8 +703,9 @@ async fn run(cli: Cli) -> Result<()> {
             println!("App IDs needed (default options): {}", v["app_ids_needed"]);
         }
         Cmd::Install {
-            path, github, update_policy, prereleases, asset, device, bundle_id, name, extensions, keep_watch, keep_device_restrictions, file_sharing,
-            increased_memory_limit, inject, export, no_install, no_auto_refresh, allow_encrypted, allow_signing_key, detach,
+            path, github, update_policy, prereleases, asset, device, bundle_id, exact_bundle_id, dry_run, name, extensions, keep_watch,
+            keep_device_restrictions, file_sharing, increased_memory_limit, inject, export, no_install, no_auto_refresh, allow_encrypted,
+            allow_signing_key, detach,
         } => {
             if no_install && export.is_none() {
                 bail!("--no-install needs --export <OUT.ipa> (otherwise the signed app would be thrown away)");
@@ -709,6 +730,7 @@ async fn run(cli: Cli) -> Result<()> {
                 .collect::<Result<Vec<_>>>()?;
             let options = InstallOptions {
                 bundle_id,
+                exact_bundle_id,
                 display_name: name,
                 remove_supported_devices: !keep_device_restrictions,
                 strip_watch_app: !keep_watch,
@@ -725,6 +747,7 @@ async fn run(cli: Cli) -> Result<()> {
                 allow_signing_key,
             };
             let export = export.map(|p| abs(&p)).transpose()?;
+            // Interactive: answers a 2FA prompt if signing in is needed.
             if !detach {
                 subscribe(&c).await?;
             }
@@ -790,6 +813,14 @@ async fn run(cli: Cli) -> Result<()> {
                 (None, None) => unreachable!(),
             };
 
+            if dry_run {
+                let r = with_prompts(&c, c.call("plan", json!({ "path": staged_path, "options": options }))).await;
+                unstage_unused(&c, &staged).await;
+                let v = r?;
+                // Exit 1 when it wouldn't fit, so scripts can check first.
+                return if print_plan(&v, json_out) { Ok(()) } else { Err(Reported(1).into()) };
+            }
+
             let v = match call(&c, "install", json!({
                 "path": staged_path, "device_udid": device, "options": options,
                 "export_path": export, "install": !no_install, "github": github_source,
@@ -828,6 +859,9 @@ async fn run(cli: Cli) -> Result<()> {
                 let mut flags: Vec<String> = Vec::new();
                 if !a.options.auto_refresh {
                     flags.push("auto-refresh off".into());
+                }
+                if a.options.exact_bundle_id {
+                    flags.push("exact bundle ID".into());
                 }
                 if a.on_device == Some(false) {
                     flags.push("not on device".into());
@@ -966,12 +1000,18 @@ async fn run(cli: Cli) -> Result<()> {
                 return Ok(());
             }
             if let (Some(a), Some(m)) = (v["available_quantity"].as_i64(), v["max_quantity"].as_u64()) {
-                println!("{a} of {m} App IDs available");
+                let next = v["next_free_at"].as_i64().map(|t| format!("; the next one frees up {} ({})", rel(t), fmt_date(t))).unwrap_or_default();
+                println!("{a} of {m} App IDs available{next}");
             }
+            let apps: Vec<AppRecord> = serde_json::from_value(call(&c, "apps", json!({})).await?).unwrap_or_default();
             for a in v["app_ids"].as_array().cloned().unwrap_or_default() {
-                println!("  {}  {}{}", a["identifier"].as_str().unwrap_or(""), a["name"].as_str().unwrap_or(""),
+                let id = a["identifier"].as_str().unwrap_or("");
+                let owner = loadside_core::budget::owner(&apps, id).map(|o| format!("  [{} {}]", o.name, o.id)).unwrap_or_default();
+                println!("  {id}  {}{}{owner}", a["name"].as_str().unwrap_or(""),
                     a["expires_at"].as_i64().map(|e| format!("  (expires {})", rel(e))).unwrap_or_default());
             }
+            let renewals: Vec<loadside_core::budget::Renewal> = serde_json::from_value(v["renewals"].clone()).unwrap_or_default();
+            print_renewals(&renewals);
         }
         Cmd::Certs => {
             subscribe(&c).await?;
@@ -1464,6 +1504,14 @@ async fn report_success(c: &Client, jobs: &[JobInfo], json_out: bool) {
         let Some(a) = j.app_id.as_deref().and_then(|id| apps.iter().find(|a| a.id == id)) else { continue };
         let until = a.expires_at.map(|e| format!(", valid until {}", fmt_date(e))).unwrap_or_default();
         println!("  {} {} on {} as {} (app id {}){until}", a.name, a.version.clone().unwrap_or_default(), a.device_name, a.bundle_id, a.id);
+        if !a.app_ids.is_empty() {
+            let ids = a.app_ids.iter().map(|i| i.identifier.as_str()).collect::<Vec<_>>().join(", ");
+            let exp = a.app_ids.iter().filter_map(|i| i.expires_at).min();
+            println!(
+                "  App IDs: {ids}{}",
+                exp.map(|e| format!(" (refreshes reuse them until {}; the first refresh after that registers them again)", fmt_date(e))).unwrap_or_default()
+            );
+        }
         if !a.original_bundle_id.is_empty() && a.original_bundle_id != a.bundle_id {
             println!(
                 "  note: signed as {} instead of {}, so it is a separate app from any copy installed by Xcode or another tool; App Group IDs (group.*) were rewritten to match.",
@@ -1471,6 +1519,71 @@ async fn report_success(c: &Client, jobs: &[JobInfo], json_out: bool) {
             );
         }
     }
+}
+
+/// Which tracked apps' next refresh registers App IDs again, and when.
+fn print_renewals(renewals: &[loadside_core::budget::Renewal]) {
+    if renewals.is_empty() {
+        return;
+    }
+    println!("\nApp ID renewals (Apple deletes App IDs 7 days after creation; refreshes reuse them until then):");
+    for r in renewals {
+        let n = r.app_ids.len();
+        let when = match r.next_refresh_at {
+            Some(t) => format!("next refresh {} ({})", rel(t), fmt_date(t)),
+            None => "auto-refresh off".into(),
+        };
+        let line = if !r.reregister.is_empty() {
+            let k = r.reregister.len();
+            format!("registers {k} App ID{} again ({})", if k == 1 { "" } else { "s" }, r.reregister.join(", "))
+        } else if let Some(e) = r.ids_expire_at {
+            format!("reuses its {n} App ID{} (first expires {})", if n == 1 { "" } else { "s" }, rel(e))
+        } else {
+            format!("uses {n} App ID{}", if n == 1 { "" } else { "s" })
+        };
+        println!("  {}  {}: {when}, {line}", r.app_id, r.name);
+    }
+}
+
+/// `install --dry-run`: what signing would cost. Returns whether it fits.
+fn print_plan(v: &Value, json_out: bool) -> bool {
+    let plan = serde_json::from_value::<loadside_core::pipeline::AppIdPlan>(v["app_ids"].clone()).ok();
+    let fits = plan.as_ref().is_some_and(|p| p.fits());
+    if json_out {
+        let mut out = json!({ "ok": fits, "fits": fits, "plan": v });
+        if let Some(p) = plan.as_ref().filter(|p| !p.fits()) {
+            out["error"] = failure_json(&p.failure(false, false), None);
+        }
+        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+        return fits;
+    }
+    let i = &v["info"];
+    println!("{} {} ({})", i["name"].as_str().unwrap_or(""), i["version"].as_str().unwrap_or(""), i["bundle_id"].as_str().unwrap_or(""));
+    for w in v["warnings"].as_array().cloned().unwrap_or_default() {
+        eprintln!("⚠ {}", w.as_str().unwrap_or(""));
+    }
+    let Some(plan) = plan else { return false };
+    println!("Signs as: {}", plan.needed.join(", "));
+    if let Some(g) = v["app_groups"].as_array().filter(|g| !g.is_empty()) {
+        println!("App groups (reused as named): {}", g.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "));
+    }
+    println!("{}", plan.summary());
+    if fits {
+        println!("✓ Fits. Nothing was signed or registered.");
+        if let Some(k) = plan.exact_would_need.filter(|k| !plan.exact_would_reuse.is_empty() && *k < plan.new.len()) {
+            println!(
+                "Note: the team already has App IDs for the app's own bundle IDs ({}); --exact-bundle-id would reuse them and need {k} new.",
+                plan.exact_would_reuse.join(", ")
+            );
+        }
+    } else {
+        let f = plan.failure(false, false);
+        println!("✗ {}", f.message);
+        if let Some(h) = f.hint {
+            println!("  {h}");
+        }
+    }
+    fits
 }
 
 fn render_bar(j: &JobInfo, last_len: &mut usize) {

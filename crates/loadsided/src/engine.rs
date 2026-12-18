@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use loadside_core::{
-    account::{self, CertSummary, Session, TwoFactorCallbackParams, TwoFactorCallbackResponse},
+    account::{self, AppIdList, CertSummary, Session, TwoFactorCallbackParams, TwoFactorCallbackResponse},
+    budget::{self, AppIdBudget},
     config::Config,
     device::{self, AttachedDevice, DeviceInfo},
     errors, ipa, paths,
@@ -109,6 +110,8 @@ pub struct Engine {
     pub(crate) github_check_lock: tokio::sync::Mutex<()>,
     /// Cached flag for whether a GitHub token exists in the Keychain.
     pub(crate) github_token_cached: Mutex<Option<bool>>,
+    /// Last App ID headroom seen (for `status`); per account/team.
+    app_id_budget: Mutex<Option<AppIdBudget>>,
 }
 
 fn f(code: &str, msg: &str) -> Failure {
@@ -124,9 +127,7 @@ fn uuid_v4() -> String {
 }
 
 pub(crate) fn fmt_date(ts: i64) -> String {
-    chrono::DateTime::from_timestamp(ts, 0)
-        .map(|d| d.with_timezone(&chrono::Local).format("%a %b %-d, %H:%M").to_string())
-        .unwrap_or_default()
+    loadside_core::fmt_local(ts)
 }
 
 impl Engine {
@@ -158,6 +159,7 @@ impl Engine {
             needs_interactive_login: AtomicBool::new(false),
             github_check_lock: tokio::sync::Mutex::new(()),
             github_token_cached: Mutex::new(None),
+            app_id_budget: Mutex::new(None),
         });
         Ok((engine, qrx, crx))
     }
@@ -255,6 +257,26 @@ impl Engine {
             config: self.config(),
             next_check_at: (next > 0).then_some(next),
             github_token_set,
+            app_id_budget: self.app_id_budget.lock().unwrap().clone(),
+            app_id_renewals: self.renewals(),
+        }
+    }
+
+    /// Tracked apps' App ID renewals, from what the records know (no network).
+    pub(crate) fn renewals(&self) -> Vec<budget::Renewal> {
+        let cfg = self.config();
+        let apps = self.state.lock().unwrap().apps.clone();
+        budget::renewals(&apps, cfg.auto_refresh, cfg.refresh_threshold_hours, loadside_core::now())
+    }
+
+    /// Remember a fresh App ID list: headroom for `status`, and each app's
+    /// App ID expiry for the renewal forecast.
+    pub(crate) fn note_app_id_list(&self, list: &AppIdList) {
+        *self.app_id_budget.lock().unwrap() = Some(AppIdBudget::from_list(list, loadside_core::now()));
+        let changed = budget::sync_records(&mut self.state.lock().unwrap().apps, list);
+        if changed {
+            self.save_state();
+            self.emit_apps();
         }
     }
 
@@ -370,6 +392,7 @@ impl Engine {
         let mut guard = self.session.lock().await;
         *guard = None;
         self.logged_in.store(false, Ordering::SeqCst);
+        *self.app_id_budget.lock().unwrap() = None;
         let email = self.state.lock().unwrap().account.take().map(|a| a.email);
         // Delete the password first and regardless of the state write: a
         // signed-out account must never be able to sign itself back in.
@@ -515,6 +538,7 @@ impl Engine {
         let info = s.account_info();
         self.state.lock().unwrap().account = Some(info.clone());
         drop(guard);
+        *self.app_id_budget.lock().unwrap() = None;
         self.save_state();
         self.emit_account(true);
         Ok(json!(info))
@@ -544,7 +568,28 @@ impl Engine {
     }
 
     pub async fn app_ids(self: &Arc<Self>) -> Result<Value, Failure> {
-        self.with_session(|mut s| async move { account::list_app_ids(&mut s).await }).await.map(|v| json!(v))
+        let list = self.with_session(|mut s| async move { account::list_app_ids(&mut s).await }).await?;
+        self.note_app_id_list(&list);
+        let mut v = json!(list);
+        v["renewals"] = json!(self.renewals());
+        v["next_free_at"] = json!(AppIdBudget::from_list(&list, loadside_core::now()).next_free_at);
+        Ok(v)
+    }
+
+    /// What installing `path` with `options` would cost in App IDs
+    /// (prepares the IPA and lists App IDs; registers nothing).
+    pub async fn plan(self: &Arc<Self>, path: &Path, options: &loadside_core::state::InstallOptions) -> Result<Value, Failure> {
+        if !path.exists() {
+            return Err(f("file_not_found", "The IPA file doesn't exist."));
+        }
+        let (p, o) = (path.to_path_buf(), options.clone());
+        let plan = self
+            .with_session(move |mut s| {
+                let (p, o) = (p.clone(), o.clone());
+                async move { pipeline::plan(&mut s, &p, &o).await }
+            })
+            .await?;
+        Ok(json!(plan))
     }
 
     pub async fn delete_app_id(self: &Arc<Self>, id: &str) -> Result<Value, Failure> {
@@ -1018,7 +1063,7 @@ impl Engine {
             // was given, plus the team suffix. Same final ID = an update.
             let team = st.account.as_ref().and_then(|a| a.team_id.clone()).unwrap_or_default();
             let base = p.options.bundle_id.as_deref().map(str::trim).filter(|b| !b.is_empty()).map(str::to_string).or(ipa_id);
-            let final_id = base.map(|b| format!("{b}.{team}"));
+            let final_id = base.map(|b| if p.options.exact_bundle_id { b } else { format!("{b}.{team}") });
             if st.account.as_ref().and_then(|a| a.is_free) == Some(true) {
                 let now = loadside_core::now();
                 let active = st
@@ -1047,6 +1092,7 @@ impl Engine {
                     export_to: export.as_deref(),
                     install,
                     expect_bundle_id: None,
+                    background,
                 },
                 job_id,
                 background,
@@ -1056,11 +1102,15 @@ impl Engine {
             Ok(o) => o,
             Err(fl) => {
                 return Err(match (udid.as_deref(), ipa_id.as_deref()) {
-                    (Some(u), Some(orig)) if install => self.note_original_copy(fl, u, orig).await,
+                    // In exact mode the unmodified ID is the one being installed.
+                    (Some(u), Some(orig)) if install && !p.options.exact_bundle_id => self.note_original_copy(fl, u, orig).await,
                     _ => fl,
                 });
             }
         };
+        if let Some(list) = &outcome.app_id_list {
+            self.note_app_id_list(list);
+        }
         let warnings = outcome.warnings.clone();
         let out = outcome.exported.as_ref().map(|p| p.display().to_string());
         self.update_job(job_id, |j| {
@@ -1175,6 +1225,7 @@ impl Engine {
                 consecutive_failures: 0,
                 on_device: Some(true),
                 github,
+                app_ids: outcome.app_ids.clone(),
             };
             match st.app_mut(&record_id) {
                 Some(r) => *r = AppRecord { installed_at: r.installed_at, ..rec },
@@ -1337,6 +1388,7 @@ impl Engine {
                             export_to: None,
                             install: true,
                             expect_bundle_id: Some(&rec.bundle_id),
+                            background,
                         },
                         self.scaled_progress_for(job_id, 0.28, 1.0),
                         background,
@@ -1368,6 +1420,7 @@ impl Engine {
                                 export_to: None,
                                 install: true,
                                 expect_bundle_id: Some(&rec.bundle_id),
+                                background,
                             },
                             self.progress_for(job_id),
                             background,
@@ -1385,6 +1438,7 @@ impl Engine {
                         export_to: None,
                         install: true,
                         expect_bundle_id: Some(&rec.bundle_id),
+                        background,
                     },
                     self.progress_for(job_id),
                     background,
@@ -1422,6 +1476,7 @@ impl Engine {
                 };
                 self.mutate_app(app_id, |a| {
                     a.last_refreshed_at = Some(now);
+                    a.app_ids = outcome.app_ids.clone();
                     a.expires_at = outcome.expires_at.or(a.expires_at);
                     a.last_error = None;
                     a.consecutive_failures = 0;
@@ -1450,6 +1505,9 @@ impl Engine {
                         }
                     }
                 });
+                if let Some(list) = &outcome.app_id_list {
+                    self.note_app_id_list(list);
+                }
                 self.save_state();
                 self.emit_apps();
                 let mut ws = extra_warnings;

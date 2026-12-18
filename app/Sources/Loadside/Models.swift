@@ -110,6 +110,7 @@ enum ExtensionsMode: String, Codable, CaseIterable, Identifiable, Sendable {
 
 struct InstallOptions: Codable, Hashable, Sendable {
     var bundleId: String?
+    var exactBundleId: Bool = false
     var displayName: String?
     var removeSupportedDevices: Bool = true
     var stripWatchApp: Bool = true
@@ -257,6 +258,7 @@ struct AppRecord: Codable, Hashable, Identifiable, Sendable {
     var consecutiveFailures: Int
     var onDevice: Bool?
     var github: GitHubSource?
+    var appIds: [AppIdUse]?
 
     var expiresDate: Date? { expiresAt.map { Date(timeIntervalSince1970: TimeInterval($0)) } }
 }
@@ -381,6 +383,24 @@ struct AppIdList: Codable, Sendable {
     var appIds: [AppIdSummary]
     var maxQuantity: Int?
     var availableQuantity: Int?
+    var nextFreeAt: Int?
+    var renewals: [AppIdRenewal]?
+}
+
+struct AppIdUse: Codable, Hashable, Sendable {
+    var identifier: String
+    var expiresAt: Int?
+}
+
+/// A tracked app's App IDs against its next refresh (budget.rs `Renewal`).
+struct AppIdRenewal: Codable, Hashable, Sendable {
+    var appId: String
+    var name: String
+    var appIds: [AppIdUse]
+    var idsExpireAt: Int?
+    var nextRefreshAt: Int?
+    /// App IDs that will be gone by the next refresh, so it registers them again.
+    var reregister: [String]
 }
 
 struct CertSummary: Codable, Hashable, Identifiable, Sendable {

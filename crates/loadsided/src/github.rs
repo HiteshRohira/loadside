@@ -1003,6 +1003,7 @@ impl Engine {
                         export_to: None,
                         install: true,
                         expect_bundle_id: Some(&rec.bundle_id),
+                        background,
                     },
                     self.scaled_progress_for(job_id, 0.28, 1.0),
                     background,
@@ -1029,11 +1030,15 @@ impl Engine {
                 if new_source_path.is_none() {
                     lib_warning = Some("Updated on the device, but couldn't update Loadside's local library copy.".into());
                 }
+                if let Some(list) = &outcome.app_id_list {
+                    self.note_app_id_list(list);
+                }
                 self.mutate_app(app_id, |a| {
                     a.name = outcome.name.clone();
                     a.version = outcome.version.clone().or(a.version.clone());
                     a.original_bundle_id = outcome.original_bundle_id.clone();
                     a.bundle_id = outcome.bundle_id.clone();
+                    a.app_ids = outcome.app_ids.clone();
                     if let Some(p) = &new_source_path {
                         a.source_path = p.clone();
                     }

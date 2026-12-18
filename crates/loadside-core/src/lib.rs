@@ -8,6 +8,7 @@
 //! mapping and the IPC protocol shared by the daemon, CLI and macOS app.
 
 pub mod account;
+pub mod budget;
 pub mod client;
 pub mod config;
 pub mod coredevice;
@@ -39,6 +40,13 @@ pub fn now() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// A unix time in local time, e.g. "Sat Dec 19, 14:05".
+pub fn fmt_local(ts: i64) -> String {
+    chrono::DateTime::from_timestamp(ts, 0)
+        .map(|d| d.with_timezone(&chrono::Local).format("%a %b %-d, %H:%M").to_string())
+        .unwrap_or_default()
 }
 
 // Re-exported so the daemon doesn't need to pin matching versions itself.

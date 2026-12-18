@@ -20,5 +20,13 @@ in the workspace Cargo.toml. Changes, all marked "Loadside patch":
   apps that name their group in Info.plist (e.g. expo-widgets' widgets and
   Live Activities) share data with their extensions. Skipped for the special
   apps that get `ALTAppGroups`.
+- `src/sideload/builder.rs`, `src/sideload/sideloader.rs`,
+  `src/dev/app_groups.rs`: optional exact bundle IDs
+  (`SideloaderBuilder::exact_bundle_ids`). The app and its extensions keep
+  their own bundle IDs (no `.TEAMID` suffix), so App IDs the team already
+  has (e.g. registered by Xcode) are reused, and the given app groups are
+  reused/created and assigned exactly as named, with no Info.plist rewrite.
+  Refused for the special apps. Several groups go out in one
+  `assignApplicationGroupToAppId` call.
 
 Drop this copy once upstream has equivalent fixes.

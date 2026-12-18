@@ -12,6 +12,8 @@ pub struct ProfileInfo {
     pub expires_at: Option<i64>,
     pub created_at: Option<i64>,
     pub provisioned_devices: Vec<String>,
+    /// `com.apple.security.application-groups` the profile grants.
+    pub app_groups: Vec<String>,
 }
 
 pub fn parse(bytes: &[u8]) -> Result<ProfileInfo> {
@@ -33,6 +35,13 @@ pub fn parse(bytes: &[u8]) -> Result<ProfileInfo> {
         created_at: date("CreationDate"),
         provisioned_devices: dict
             .get("ProvisionedDevices")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_string().map(str::to_string)).collect())
+            .unwrap_or_default(),
+        app_groups: dict
+            .get("Entitlements")
+            .and_then(|v| v.as_dictionary())
+            .and_then(|e| e.get("com.apple.security.application-groups"))
             .and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|v| v.as_string().map(str::to_string)).collect())
             .unwrap_or_default(),

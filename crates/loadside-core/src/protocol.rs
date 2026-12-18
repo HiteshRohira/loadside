@@ -190,6 +190,13 @@ pub struct Snapshot {
     pub next_check_at: Option<i64>,
     #[serde(default)]
     pub github_token_set: bool,
+    /// Last known App ID headroom (from the most recent install, refresh
+    /// or `app_ids` call; None until one ran since the daemon started).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id_budget: Option<crate::budget::AppIdBudget>,
+    /// Which tracked apps' next refresh registers their App IDs again.
+    #[serde(default)]
+    pub app_id_renewals: Vec<crate::budget::Renewal>,
 }
 
 /// Parameters of the `install` method.

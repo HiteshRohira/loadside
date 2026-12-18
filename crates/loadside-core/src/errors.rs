@@ -179,11 +179,19 @@ pub fn classify(detail: &str, dev_code: Option<i64>, auth_code: Option<i64>) -> 
         return f("max_certs", "Your Apple ID has reached its development certificate limit.",
             "Revoke an unused certificate in Account → Certificates. Apps signed with a revoked certificate stop launching until refreshed.");
     }
+    if has(&t, &["is not available"]) && has(&t, &["identifier", "app id"]) {
+        return f("bundle_id_unavailable", "Apple won't register this bundle ID for your team: another developer team already owns it.",
+            "Exact bundle IDs only work for IDs your team owns (for example apps you build in Xcode with this Apple ID). Install without --exact-bundle-id, or pick your own with --bundle-id.");
+    }
+    if has(&t, &["app group"]) && has(&t, &["failed to find or create", "failed to assign", "failed to add developer app group", "failed to list developer app groups"]) {
+        return f("app_group_failed", "Apple wouldn't set up the app's App Group for this team.",
+            "With --exact-bundle-id the app's own group (from its entitlements) is used as named, so it must belong to this team (Xcode registers it when you build the app with this Apple ID). Check the group name in the app's entitlements, or install without --exact-bundle-id.");
+    }
     if has(&t, &["not enough available app ids", "maximum app id", "app id limit", "you may create up to 10 app ids"])
         || matches!(dev_code, Some(9400..=9402))
     {
         return f("app_id_limit", "No free App IDs left this week.",
-            "Free accounts can create 10 App IDs per rolling 7 days, and every app extension needs its own. Set Extensions to \"Strip\" or \"Reuse main\", or wait until older App IDs expire (Account → App IDs shows when).");
+            "Free accounts can have 10 App IDs at a time, each lasting 7 days, and every app extension needs its own. Refreshes reuse an app's App IDs only until they expire, then register them again. Set Extensions to \"Strip\" or \"Reuse main\", or wait until older App IDs expire (`loadside app-ids` shows when).");
     }
     if dev_code == Some(1100) || has(&t, &["session has expired"]) || (has(&t, &["developer", "services", "qh65b2"]) && (http_status(&t, 401) || has(&t, &["unauthorized"]))) {
         return f("session_expired", "Your Apple developer session expired.",
@@ -359,10 +367,14 @@ pub fn code_meta(code: &str) -> CodeMeta {
         }
         // Apple's services and limits
         "anisette_unavailable" | "apple_unavailable" | "rate_limited" => ("apple", Some(true)),
-        "anisette_rejected" | "max_certs" | "app_id_limit" | "signing_key_requested" => ("apple", Some(false)),
+        "anisette_rejected" | "max_certs" | "app_id_limit" | "signing_key_requested" | "bundle_id_unavailable" | "app_group_failed" | "app_group_missing" => {
+            ("apple", Some(false))
+        }
         // The IPA / options
         "encrypted_ipa" | "invalid_ipa" | "inject_no_space" | "inject_unsupported" | "inject_missing" | "unsafe_bundle" | "invalid_bundle_id"
-        | "file_not_found" | "source_missing" | "verification_failed" | "bundle_id_mismatch" => ("app", Some(false)),
+        | "file_not_found" | "source_missing" | "verification_failed" | "bundle_id_mismatch" | "exact_bundle_id_unsupported" | "invalid_app_group" => {
+            ("app", Some(false))
+        }
         "network" => ("network", Some(true)),
         "github_rate_limit" | "download_incomplete" | "checksum_mismatch" | "github_http" | "github_download" => ("github", Some(true)),
         c if c.starts_with("github_") || c.starts_with("asset_") || matches!(c, "invalid_repo" | "invalid_url" | "no_github" | "no_ipa_asset" | "up_to_date" | "invalid_asset" | "no_releases" | "repo_hijacked") => {
@@ -382,7 +394,14 @@ pub fn code_meta(code: &str) -> CodeMeta {
 pub fn cli_steps(code: &str) -> &'static [&'static str] {
     match code {
         "max_certs" => &["loadside certs", "loadside revoke-cert <SERIAL>"],
-        "app_id_limit" => &["loadside app-ids", "loadside install <IPA> --extensions strip   # or --extensions reuse"],
+        "app_id_limit" => &[
+            "loadside app-ids",
+            "loadside install <IPA> --exact-bundle-id   # reuses App IDs Xcode registered for the app",
+            "loadside install <IPA> --extensions strip   # or --extensions reuse",
+        ],
+        "bundle_id_unavailable" | "app_group_failed" | "app_group_missing" | "exact_bundle_id_unsupported" => {
+            &["loadside app-ids", "loadside install <IPA>   # without --exact-bundle-id"]
+        }
         "free_app_limit" => &["loadside apps", "loadside remove <APP_ID> --uninstall"],
         "session_expired" | "needs_login" | "needs_2fa" | "needs_interaction" | "bad_credentials" | "login_cancelled" | "bad_2fa_code"
         | "prompt_timeout" | "prompt_cancelled" => &["loadside login --email <APPLE_ID> --password-stdin < password-file", "loadside answer-2fa <CODE>"],
@@ -416,6 +435,11 @@ mod tests {
     fn maps_common_errors() {
         assert_eq!(classify("Developer error 7460: x", Some(7460), None).code, "max_certs");
         assert_eq!(classify("Not enough available app IDs. 3 are required", None, None).code, "app_id_limit");
+        assert_eq!(
+            classify("Failed to add developer app ID: Developer error 9401: An App ID with Identifier 'com.nuvio.media' is not available. Please enter a different string.", Some(9401), None).code,
+            "bundle_id_unavailable"
+        );
+        assert_eq!(classify("signing failed: Failed to find or create app group group.com.x: Failed to add developer app group", None, None).code, "app_group_failed");
         assert_eq!(classify("installation failed: ApplicationVerificationFailed The maximum number of apps for free development profiles has been reached.", None, None).code, "free_app_limit");
         assert_eq!(classify("lockdown: PasswordProtected", None, None).code, "device_locked");
         assert_eq!(

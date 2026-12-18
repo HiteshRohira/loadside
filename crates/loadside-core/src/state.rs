@@ -22,9 +22,14 @@ pub enum ExtensionsMode {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct InstallOptions {
-    /// Override the bundle identifier (the team ID is appended automatically
-    /// by Apple's free provisioning, so this is the part before it).
+    /// Override the bundle identifier (the team ID is appended to it unless
+    /// `exact_bundle_id` is on).
     pub bundle_id: Option<String>,
+    /// Sign with the app's own bundle IDs (no `.TEAMID` suffix) and its own
+    /// app groups, reusing the App IDs and groups the team already has (for
+    /// example ones Xcode registered). Kept on the app record, so refreshes
+    /// and updates sign it the same way.
+    pub exact_bundle_id: bool,
     /// Override the name shown on the home screen.
     pub display_name: Option<String>,
     /// Drop `UISupportedDevices` so the app installs on any device model.
@@ -51,6 +56,7 @@ impl Default for InstallOptions {
     fn default() -> Self {
         Self {
             bundle_id: None,
+            exact_bundle_id: false,
             display_name: None,
             remove_supported_devices: true,
             strip_watch_app: true,
@@ -207,6 +213,19 @@ pub struct AppRecord {
     /// Optional GitHub repository tracking for automatic release updates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<GitHubSource>,
+    /// The App IDs this app was last signed with (the app's and each
+    /// extension's), with Apple's expiry for each. A refresh reuses them
+    /// until they expire, then has to register them again.
+    pub app_ids: Vec<AppIdUse>,
+}
+
+/// One App ID an app is signed with.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct AppIdUse {
+    pub identifier: String,
+    /// When Apple deletes it (free accounts: 7 days after it was created).
+    pub expires_at: Option<i64>,
 }
 
 impl Default for AppRecord {
@@ -231,6 +250,7 @@ impl Default for AppRecord {
             consecutive_failures: 0,
             on_device: None,
             github: None,
+            app_ids: Vec::new(),
         }
     }
 }

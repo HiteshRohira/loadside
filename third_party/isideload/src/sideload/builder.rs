@@ -81,6 +81,17 @@ pub struct SideloaderBuilder<C: MaxCertsCallback, E: ExtensionsBehaviorCallback>
     storage: Option<Box<dyn SideloadingStorage>>,
     machine_name: Option<String>,
     delete_app_after_install: bool,
+    exact_bundle_ids: Option<ExactBundleIds>,
+}
+
+/// Loadside patch: sign with the app's own bundle IDs (no `.TEAMID` suffix),
+/// reusing App IDs and app groups the team already has (for example ones
+/// Xcode registered), and leave app group names alone.
+#[derive(Debug, Clone, Default)]
+pub struct ExactBundleIds {
+    /// App groups to assign to every App ID, exactly as named. Existing
+    /// groups are reused; missing ones are created. Empty = no app groups.
+    pub app_groups: Vec<String>,
 }
 
 impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> SideloaderBuilder<C, E> {
@@ -95,7 +106,14 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> SideloaderBuilder<C, E>
             max_certs_behavior: None,
             delete_app_after_install: true,
             extensions_behavior: None,
+            exact_bundle_ids: None,
         }
+    }
+
+    /// Loadside patch: see [`ExactBundleIds`].
+    pub fn exact_bundle_ids(mut self, exact: Option<ExactBundleIds>) -> Self {
+        self.exact_bundle_ids = exact;
+        self
     }
 
     /// Set the team selection behavior
@@ -163,5 +181,6 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> SideloaderBuilder<C, E>
                 )),
             self.delete_app_after_install,
         )
+        .with_exact_bundle_ids(self.exact_bundle_ids)
     }
 }

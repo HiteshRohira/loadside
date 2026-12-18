@@ -9,7 +9,7 @@ use crate::{
     sideload::{
         TeamSelection,
         application::{Application, SpecialApp},
-        builder::{ExtensionsBehavior, ExtensionsBehaviorSelection, MaxCertsBehavior},
+        builder::{ExactBundleIds, ExtensionsBehavior, ExtensionsBehaviorSelection, MaxCertsBehavior},
         cert_identity::CertificateIdentity,
         sign,
     },
@@ -38,6 +38,7 @@ pub struct Sideloader<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> {
     extensions_behavior: ExtensionsBehaviorSelection<E>,
     delete_app_after_install: bool,
     team: Option<DeveloperTeam>,
+    exact_bundle_ids: Option<ExactBundleIds>,
 }
 
 impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
@@ -64,7 +65,14 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
             extensions_behavior,
             delete_app_after_install,
             team: None,
+            exact_bundle_ids: None,
         }
+    }
+
+    /// Loadside patch: see [`ExactBundleIds`].
+    pub fn with_exact_bundle_ids(mut self, exact: Option<ExactBundleIds>) -> Self {
+        self.exact_bundle_ids = exact;
+        self
     }
 
     /// Sign the app at the provided path and return the path to the signed app bundle (in a temp dir). To sign and install, see [`Self::install_app`].
@@ -108,7 +116,19 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
 
         let main_bundle_id = app.main_bundle_id()?;
         let main_app_name = app.main_app_name()?;
-        let main_app_id_str = format!("{}.{}", main_bundle_id, team.team_id);
+        // Loadside patch: exact mode keeps the app's own bundle IDs (this
+        // still checks that every extension shares the app's prefix).
+        let exact = self.exact_bundle_ids.clone();
+        if exact.is_some() && special.is_some() {
+            bail!(
+                "{} can't be signed with its own bundle ID: it needs the team-suffixed ID it refreshes itself with",
+                special.as_ref().map(|s| s.to_string()).unwrap_or_default()
+            );
+        }
+        let main_app_id_str = match exact {
+            Some(_) => main_bundle_id.clone(),
+            None => format!("{}.{}", main_bundle_id, team.team_id),
+        };
         app.update_bundle_id(&main_bundle_id, &main_app_id_str)?;
 
         let extensions_behavior = self
@@ -141,19 +161,37 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
             }
         );
 
-        let app_group = self
-            .dev_session
-            .ensure_app_group(&team, &main_app_name, &group_identifier, None)
-            .await?;
+        // Loadside patch: in exact mode use the app's own groups, as named.
+        let group_names: Vec<String> = match &exact {
+            Some(e) => e.app_groups.clone(),
+            None => vec![group_identifier.clone()],
+        };
+        let mut app_groups = Vec::new();
+        for name in &group_names {
+            app_groups.push(
+                self.dev_session
+                    .ensure_app_group(&team, &main_app_name, name, None)
+                    .await
+                    .context(format!("Failed to find or create app group {name}"))?,
+            );
+        }
 
         for app_id in app_ids.iter_mut() {
-            app_id
-                .ensure_group_feature(&mut self.dev_session, &team)
-                .await?;
+            if !app_groups.is_empty() {
+                app_id
+                    .ensure_group_feature(&mut self.dev_session, &team)
+                    .await?;
 
-            self.dev_session
-                .assign_app_group(&team, &app_group, app_id, None)
-                .await?;
+                let assigned = match app_groups.as_slice() {
+                    [one] => self.dev_session.assign_app_group(&team, one, app_id, None).await,
+                    many => self.dev_session.assign_app_groups(&team, many, app_id, None).await,
+                };
+                assigned.context(format!(
+                    "Failed to assign app group(s) {} to {}",
+                    group_names.join(", "),
+                    app_id.identifier
+                ))?;
+            }
 
             if increased_memory_limit {
                 self.dev_session
@@ -169,7 +207,8 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
         info!("App IDs configured");
 
         // Loadside patch: special apps get ALTAppGroups instead; leave them be.
-        if special.is_none() {
+        // Exact mode keeps the app's own group names, so nothing to rewrite.
+        if special.is_none() && exact.is_none() {
             app.rewrite_app_group_references(&group_identifier);
         }
 
