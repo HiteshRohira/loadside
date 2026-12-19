@@ -56,7 +56,7 @@ loadside devices
 loadside inspect App.ipa
 loadside install App.ipa [--bundle-id x] [--name "My App"] [--extensions register|reuse|strip] \
                          [--inject tweak.deb --inject libellekit.dylib] [--file-sharing] [--export out.ipa]
-loadside install --github owner/repo [--exact-bundle-id] [--dry-run]
+loadside install --github owner/repo [--exact-bundle-id | --suffix-bundle-id] [--dry-run]
 loadside track <id> owner/repo | check-updates | update <id> | auto-refresh <id> on|off
 loadside apps | refresh <id> | refresh --all | remove <id> --uninstall
 loadside app-ids | certs | revoke-cert <serial>
@@ -68,13 +68,17 @@ loadside logs -f | config [key value] | daemon status|install|restart
 
 ### App IDs on a free account
 
-A free team can hold 10 App IDs, and Apple deletes each one 7 days after it was created. Installing an app uses one, plus one per widget or other extension. A refresh reuses an app's App IDs while they still exist, so it's free inside that window. Once they've expired, the next refresh has to register them again and takes slots like a new app would. With the default schedule (refresh 3 days before the app expires) that's every other refresh, so in practice each app costs its App IDs about once a week.
+A free team can hold 10 App IDs, and Apple deletes each one 7 days after it was created. Installing an app uses one, plus one per widget or other extension. A refresh reuses an app's App IDs while they still exist, so it's free inside that window. Once they've expired, the next refresh has to register them again and takes slots like a new app would. A refresh restarts the app's 7 days, not its App IDs' 7 days.
+
+Refreshing later therefore uses fewer App IDs. With the default schedule (refresh when the app has 2 days left) each app registers its App IDs again about every 10 days; at 3 days left it's every 8, at 1 day left every 12, with less time to spare if the phone can't be reached. Change it in Settings or with `loadside config refresh_threshold_hours 48`.
 
 Before an install or refresh registers anything, Loadside compares what it needs with what's free and stops with a clear message (and a suggestion) if it wouldn't fit. `loadside install … --dry-run` shows the cost without signing anything. `loadside app-ids` and `loadside status` show which tracked apps' next refresh will register App IDs again, and when.
 
 ### Exact bundle IDs
 
-By default Loadside signs an app as `<bundle id>.<TEAMID>`, so it installs next to any copy from Xcode or the App Store. With `--exact-bundle-id` it keeps the app's own bundle IDs (extensions too) and its own App Groups as named. App IDs and groups your team already has (for example ones Xcode registered when you built the app) are reused, so the install costs no new App IDs, and it replaces the Xcode-installed copy in place, keeping its data. The setting is stored with the app, so refreshes, updates and auto-refresh keep using it. It only works for bundle IDs your team owns. If Apple refuses an ID or group, or the profile lacks the app's group, the install stops with an error; it never falls back to suffixed IDs.
+Loadside normally signs an app as `<bundle id>.<TEAMID>`, so it installs next to any copy from Xcode or the App Store. If a free account already has all of the app's own App IDs (usually because you built it in Xcode), a new install keeps those instead and says so. An app Loadside already tracks always keeps the ID it was installed with. `--exact-bundle-id` and `--suffix-bundle-id` choose either mode yourself.
+
+With exact IDs Loadside keeps the app's own bundle IDs (extensions too) and its own App Groups as named. App IDs and groups your team already has (for example ones Xcode registered when you built the app) are reused, so the install costs no new App IDs, and it replaces the Xcode-installed copy in place, keeping its data. The setting is stored with the app, so refreshes, updates and auto-refresh keep using it. It only works for bundle IDs your team owns. If Apple refuses an ID or group, or the profile lacks the app's group, the install stops with an error; it never falls back to suffixed IDs.
 
 ### Scripts and agents
 

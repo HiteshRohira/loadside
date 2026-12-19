@@ -19,6 +19,9 @@ use serde_json::{Value, json};
     name = "loadside",
     version,
     about = "Sideload IPAs onto your iPhone/iPad with your Apple ID",
+    // At the top, not in after_help: agents read help through `head -40`.
+    long_about = "Sideload IPAs onto your iPhone/iPad with your Apple ID\n\n\
+        Before installing, run the same `loadside install ...` with --dry-run: it shows the bundle ID, what it replaces and the App IDs it needs, and changes nothing. More for scripts and agents at the end.",
     propagate_version = true,
     after_help = "Scripting / agents:\n  \
         --json prints one JSON document on stdout, for failures too: {\"ok\": false, \"error\": {code, category, message, hint, detail, retryable, next_commands}, \"jobs\": [...]}.\n  \
@@ -95,6 +98,15 @@ enum Cmd {
     /// Show what's inside an IPA
     Inspect { path: PathBuf },
     /// Sign and install an IPA (from a local file or a GitHub repository)
+    ///
+    /// Add --dry-run first to see the bundle IDs it would sign as, whether it
+    /// replaces a copy on the phone, and how many of the account's 10 App IDs it
+    /// needs. It signs and registers nothing, and exits 1 if it wouldn't fit.
+    ///
+    /// The bundle ID is picked for you: an app Loadside already tracks keeps its
+    /// ID; a new app keeps its own if the account already has all its App IDs
+    /// (e.g. built in Xcode), else ".TEAMID" is added. Override with
+    /// --exact-bundle-id or --suffix-bundle-id.
     Install {
         /// Local .ipa or .app path (omit when using --github)
         path: Option<PathBuf>,
@@ -119,9 +131,14 @@ enum Cmd {
         /// Keep the app's own bundle IDs (no ".TEAMID" suffix) and its own app
         /// groups, reusing App IDs the team already has (e.g. ones Xcode
         /// registered). Replaces a copy Xcode installed, keeping its data.
-        /// Remembered for refreshes and updates.
-        #[arg(long, visible_alias = "keep-bundle-id")]
+        /// Remembered for refreshes and updates. On by default when the account
+        /// already has all of the app's own App IDs.
+        #[arg(long, visible_alias = "keep-bundle-id", conflicts_with = "suffix_bundle_id")]
         exact_bundle_id: bool,
+        /// Always add ".TEAMID" to the bundle IDs, so the app installs next to a
+        /// copy from Xcode or the App Store (registers its own App IDs)
+        #[arg(long)]
+        suffix_bundle_id: bool,
         /// Only show what it would cost in App IDs; sign and install nothing
         #[arg(long, conflicts_with_all = ["detach", "export", "no_install"])]
         dry_run: bool,
@@ -347,7 +364,15 @@ fn next_commands(f: &Failure, job_id: Option<&str>) -> Vec<String> {
     if let Some(j) = job_id {
         v.push(format!("loadside logs --job {j}"));
     }
-    v.extend(loadside_core::errors::cli_steps(&f.code).iter().map(|s| s.to_string()));
+    let hint = f.hint.as_deref().unwrap_or("");
+    v.extend(
+        loadside_core::errors::cli_steps(&f.code)
+            .iter()
+            // The preflight's hint names these only when they'd make it fit.
+            .filter(|s| f.code != "app_id_limit" || !s.contains("--exact-bundle-id") || hint.contains("--exact-bundle-id"))
+            .filter(|s| f.code != "app_id_limit" || !s.contains("--extensions strip") || hint.to_lowercase().contains("extensions"))
+            .map(|s| s.to_string()),
+    );
     v
 }
 
@@ -703,7 +728,7 @@ async fn run(cli: Cli) -> Result<()> {
             println!("App IDs needed (default options): {}", v["app_ids_needed"]);
         }
         Cmd::Install {
-            path, github, update_policy, prereleases, asset, device, bundle_id, exact_bundle_id, dry_run, name, extensions, keep_watch,
+            path, github, update_policy, prereleases, asset, device, bundle_id, exact_bundle_id, suffix_bundle_id, dry_run, name, extensions, keep_watch,
             keep_device_restrictions, file_sharing, increased_memory_limit, inject, export, no_install, no_auto_refresh, allow_encrypted,
             allow_signing_key, detach,
         } => {
@@ -746,6 +771,9 @@ async fn run(cli: Cli) -> Result<()> {
                 allow_encrypted,
                 allow_signing_key,
             };
+            // Neither flag: the daemon keeps the app's own bundle IDs when the
+            // account already has them.
+            let auto_bundle_id = !exact_bundle_id && !suffix_bundle_id;
             let export = export.map(|p| abs(&p)).transpose()?;
             // Interactive: answers a 2FA prompt if signing in is needed.
             if !detach {
@@ -814,7 +842,9 @@ async fn run(cli: Cli) -> Result<()> {
             };
 
             if dry_run {
-                let r = with_prompts(&c, c.call("plan", json!({ "path": staged_path, "options": options }))).await;
+                let r = with_prompts(&c, c.call("plan", json!({
+                    "path": staged_path, "options": options, "auto_bundle_id": auto_bundle_id, "device_udid": device,
+                }))).await;
                 unstage_unused(&c, &staged).await;
                 let v = r?;
                 // Exit 1 when it wouldn't fit, so scripts can check first.
@@ -823,7 +853,7 @@ async fn run(cli: Cli) -> Result<()> {
 
             let v = match call(&c, "install", json!({
                 "path": staged_path, "device_udid": device, "options": options,
-                "export_path": export, "install": !no_install, "github": github_source,
+                "export_path": export, "install": !no_install, "github": github_source, "auto_bundle_id": auto_bundle_id,
             })).await {
                 Ok(v) => v,
                 Err(e) => {
@@ -1564,6 +1594,9 @@ fn print_plan(v: &Value, json_out: bool) -> bool {
     }
     let Some(plan) = plan else { return false };
     println!("Signs as: {}", plan.needed.join(", "));
+    if let Some(n) = v["bundle_id_note"].as_str() {
+        println!("{n}");
+    }
     if let Some(g) = v["app_groups"].as_array().filter(|g| !g.is_empty()) {
         println!("App groups (reused as named): {}", g.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "));
     }
@@ -1916,6 +1949,28 @@ mod tests {
         assert_eq!(v["next_commands"][0], "loadside logs --job abc");
         assert_eq!(v["next_commands"][1], "loadside certs");
         assert_eq!(exit_code(&f), 1);
+    }
+
+    #[test]
+    fn help_mentions_the_dry_run_near_the_top() {
+        use clap::CommandFactory;
+        let top = |h: String| h.lines().take(30).collect::<Vec<_>>().join("\n");
+        let mut c = Cli::command();
+        assert!(top(c.render_long_help().to_string()).contains("--dry-run"));
+        let i = c.find_subcommand_mut("install").unwrap();
+        let h = top(i.render_long_help().to_string());
+        assert!(h.contains("--dry-run") && h.contains("--suffix-bundle-id"), "{h}");
+    }
+
+    #[test]
+    fn app_id_limit_only_suggests_what_would_fit() {
+        let cmds = |hint: &str| next_commands(&Failure::new("app_id_limit", "No room.").with_hint(hint), None).join("\n");
+        let neither = cmds("The next App ID frees up at 18:39.");
+        assert!(neither.contains("app-ids") && !neither.contains("--exact-bundle-id") && !neither.contains("--extensions"), "{neither}");
+        let exact = cmds("Install with --exact-bundle-id to reuse them (0 new needed).");
+        assert!(exact.contains("--exact-bundle-id") && !exact.contains("--extensions"), "{exact}");
+        let strip = cmds("Leaving extensions out (--extensions strip) needs only 1 new App ID.");
+        assert!(!strip.contains("--exact-bundle-id") && strip.contains("--extensions strip"), "{strip}");
     }
 
     #[test]

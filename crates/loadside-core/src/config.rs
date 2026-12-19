@@ -42,7 +42,9 @@ impl Default for Config {
         Self {
             anisette_url: DEFAULT_ANISETTE_URL.to_string(),
             auto_refresh: true,
-            refresh_threshold_hours: 72,
+            // Later refreshes use fewer App IDs: at 2 days left an app registers
+            // them again every 10 days, at 3 days left every 8 (budget.rs).
+            refresh_threshold_hours: 48,
             check_interval_minutes: 30,
             release_check_interval_minutes: 60,
             machine_name: default_machine_name(),

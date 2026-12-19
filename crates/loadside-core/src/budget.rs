@@ -4,8 +4,8 @@
 //! it was created. Signing reuses an App ID that still exists, so a refresh
 //! inside that window costs nothing. A refresh after it has to register the
 //! App ID again, which takes a slot like a new app would. With the default
-//! refresh threshold that happens about every other refresh: each app costs
-//! its App IDs (1, plus 1 per extension) roughly once a week.
+//! refresh threshold (2 days left) that's every other refresh: each app
+//! registers its App IDs (1, plus 1 per extension) about every 10 days.
 
 use serde::{Deserialize, Serialize};
 

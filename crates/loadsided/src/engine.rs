@@ -17,7 +17,7 @@ use loadside_core::{
     pipeline::{self, CertChooser},
     protocol::{Event, Failure, InstallParams, JobInfo, JobKind, JobStatus, Snapshot},
     secrets,
-    state::{AppRecord, State},
+    state::{AppRecord, InstallOptions, State},
 };
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
@@ -552,13 +552,21 @@ impl Engine {
     {
         // Reads like App IDs and certificates are fetched automatically by
         // the app; they must never pop up a 2FA prompt on their own.
-        let s = self.session(false, false).await?;
+        self.with_session_as(false, op).await
+    }
+
+    async fn with_session_as<T, F, Fut>(self: &Arc<Self>, interactive: bool, op: F) -> Result<T, Failure>
+    where
+        F: Fn(Session) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let s = self.session(false, interactive).await?;
         match op(s).await {
             Ok(v) => Ok(v),
             Err(e) => {
                 let fl = errors::explain(&e);
                 if fl.code == "session_expired" {
-                    let s = self.session(true, false).await?;
+                    let s = self.session(true, interactive).await?;
                     op(s).await.map_err(|e| errors::explain(&e))
                 } else {
                     Err(fl)
@@ -578,18 +586,64 @@ impl Engine {
 
     /// What installing `path` with `options` would cost in App IDs
     /// (prepares the IPA and lists App IDs; registers nothing).
-    pub async fn plan(self: &Arc<Self>, path: &Path, options: &loadside_core::state::InstallOptions) -> Result<Value, Failure> {
+    /// `auto_bundle_id` picks the bundle ID mode as an install would.
+    pub async fn plan(self: &Arc<Self>, path: &Path, options: &InstallOptions, auto_bundle_id: bool, udid: Option<&str>) -> Result<Value, Failure> {
         if !path.exists() {
             return Err(f("file_not_found", "The IPA file doesn't exist."));
         }
+        let mut options = options.clone();
+        if auto_bundle_id {
+            options.exact_bundle_id = self.choose_exact(path, &options, udid, false).await?;
+        }
+        let plan = self.plan_with(path, &options, false).await?;
+        let mut v = json!(plan);
+        v["exact_bundle_id"] = json!(options.exact_bundle_id);
+        // In words, so a script or agent needn't know what the mode means.
+        v["bundle_id_note"] = json!(if options.exact_bundle_id {
+            "Keeps the app's own bundle ID: replaces any copy with that ID on the phone (for example one installed by Xcode) and keeps its data. --suffix-bundle-id installs a separate copy instead."
+        } else {
+            "Adds the team ID to the bundle ID: updates a copy Loadside installed that way, and leaves a copy installed by Xcode or the App Store alone."
+        });
+        Ok(v)
+    }
+
+    async fn plan_with(self: &Arc<Self>, path: &Path, options: &InstallOptions, interactive: bool) -> Result<pipeline::Plan, Failure> {
         let (p, o) = (path.to_path_buf(), options.clone());
-        let plan = self
-            .with_session(move |mut s| {
-                let (p, o) = (p.clone(), o.clone());
-                async move { pipeline::plan(&mut s, &p, &o).await }
-            })
-            .await?;
-        Ok(json!(plan))
+        self.with_session_as(interactive, move |mut s| {
+            let (p, o) = (p.clone(), o.clone());
+            async move { pipeline::plan(&mut s, &p, &o).await }
+        })
+        .await
+    }
+
+    /// Whether an install that doesn't say should keep the app's own bundle
+    /// IDs: as the copy Loadside already tracks, else only when the account
+    /// already has all of them (Xcode registered them, say), so it costs no
+    /// App IDs. Never switches a tracked app: that'd be a second copy.
+    async fn choose_exact(self: &Arc<Self>, path: &Path, options: &InstallOptions, udid: Option<&str>, interactive: bool) -> Result<bool, Failure> {
+        // A custom bundle ID isn't the app's own.
+        if options.exact_bundle_id || options.bundle_id.as_deref().is_some_and(|b| !b.trim().is_empty()) {
+            return Ok(options.exact_bundle_id);
+        }
+        let p = path.to_path_buf();
+        let original = tokio::task::spawn_blocking(move || ipa::inspect(&p).ok().map(|i| i.bundle_id)).await.ok().flatten();
+        if let Some(original) = original {
+            let st = self.state.lock().unwrap();
+            let team = st.account.as_ref().and_then(|a| a.team_id.clone()).unwrap_or_default();
+            if let Some(exact) = pipeline::tracked_exact(&st.apps, &original, &team, udid) {
+                return Ok(exact);
+            }
+        }
+        if !self.plan_with(path, options, interactive).await?.app_ids.prefers_exact() {
+            return Ok(false);
+        }
+        // Some apps can't keep their own IDs (AltStore and the like).
+        let exact = InstallOptions { exact_bundle_id: true, ..options.clone() };
+        match self.plan_with(path, &exact, interactive).await {
+            Ok(_) => Ok(true),
+            Err(fl) if matches!(fl.code.as_str(), "exact_bundle_id_unsupported" | "invalid_app_group") => Ok(false),
+            Err(fl) => Err(fl),
+        }
     }
 
     pub async fn delete_app_id(self: &Arc<Self>, id: &str) -> Result<Value, Failure> {
@@ -1048,6 +1102,22 @@ impl Engine {
         } else {
             p.device_udid.clone().filter(|u| !u.is_empty() && self.device_connected(u))
         };
+
+        let mut resolved = p.clone();
+        if p.auto_bundle_id && !p.options.exact_bundle_id {
+            let progress = self.progress_for(job_id);
+            progress("Checking App IDs", 0.01);
+            resolved.options.exact_bundle_id = self.choose_exact(&src, &p.options, udid.as_deref(), !background).await?;
+            if resolved.options.exact_bundle_id {
+                progress("Keeping the app's own bundle ID (replaces a copy from Xcode, keeps its data)", 0.02);
+                self.update_job(job_id, |j| {
+                    j.warnings.push(
+                        "Kept the app's own bundle ID, because its App IDs are already on your account. It replaces a copy installed by Xcode and keeps that copy's data.".into(),
+                    )
+                });
+            }
+        }
+        let p = &resolved;
 
         let ipa_id = if install {
             let s2 = src.clone();

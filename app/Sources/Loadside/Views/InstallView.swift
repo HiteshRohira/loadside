@@ -12,6 +12,8 @@ struct InstallSheet: View {
     @State private var inspect: InspectResult?
     @State private var inspectError: Failure?
     @State private var options = InstallOptions()
+    /// The user chose the bundle ID mode; until then Loadside picks it.
+    @State private var exactTouched = false
     @State private var githubPolicy: UpdatePolicy = .onRefresh
     @State private var deviceUdid = ""
     @State private var jobId: String?
@@ -65,7 +67,41 @@ struct InstallSheet: View {
                 deviceUdid = first.udid
             }
         }
+        .onChange(of: autoExact) { _, exact in
+            if !exactTouched { options.exactBundleId = exact }
+        }
         .onDisappear(perform: cleanUp)
+    }
+
+    /// What the daemon picks when the user hasn't (engine.rs `choose_exact`):
+    /// the mode a copy Loadside tracks was signed with, else the app's own
+    /// bundle IDs only when the account already has all of them.
+    private var autoExact: Bool {
+        guard let i = inspect?.info, (options.bundleId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !Self.keyReceivers.contains(i.bundleId) else { return false }
+        let tracked = store.apps.filter { a in
+            a.originalBundleId == i.bundleId && a.deviceUdid == deviceUdid
+                && (a.options.bundleId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && (a.options.exactBundleId || a.teamId == store.account?.teamId)
+        }
+        if let a = tracked.max(by: { ($0.lastRefreshedAt ?? $0.installedAt) < ($1.lastRefreshedAt ?? $1.installedAt) }) {
+            return a.options.exactBundleId
+        }
+        guard store.appIds?.availableQuantity != nil else { return false }
+        let registered = Set(store.appIds?.appIds.map(\.identifier) ?? [])
+        return neededIdentifiers(i, exact: true).allSatisfy { registered.contains($0.identifier) }
+    }
+
+    private func chooseExact(_ exact: Bool) {
+        exactTouched = true
+        options.exactBundleId = exact
+    }
+
+    /// Until the user picks a mode the daemon decides, with fresh App IDs.
+    private var submittedOptions: InstallOptions {
+        var o = options
+        if !exactTouched { o.exactBundleId = false }
+        return o
     }
 
     // MARK: Form
@@ -305,9 +341,15 @@ struct InstallSheet: View {
                                 Text("Your team already has App IDs for \(i.bundleId) (from Xcode, for example). Keeping the app's own bundle ID reuses them and uses \(exactMissing.isEmpty ? "none" : "\(exactMissing.count)"); it replaces that copy and keeps its data.")
                                     .font(.caption).foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
-                                Button("Keep the App's Own Bundle ID") { options.exactBundleId = true }
+                                Button("Keep the App's Own Bundle ID") { chooseExact(true) }
                                     .controlSize(.small)
                             }
+                        } else if options.exactBundleId, !exactTouched {
+                            Text("Keeps the app's own bundle ID. It replaces a copy installed by Xcode and keeps its data.")
+                                .font(.caption).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Button("Install a Separate Copy") { chooseExact(false) }
+                                .controlSize(.small)
                         }
                     }
                 }
@@ -344,7 +386,7 @@ struct InstallSheet: View {
                     GridRow(alignment: .top) {
                         Text("")
                         VStack(alignment: .leading, spacing: 4) {
-                            Toggle("Keep the app's own bundle ID", isOn: $options.exactBundleId)
+                            Toggle("Keep the app's own bundle ID", isOn: Binding(get: { options.exactBundleId }, set: chooseExact))
                             Text(options.exactBundleId
                                  ? "Signs it as is, with its own App Group, reusing App IDs your team already has (Xcode's, say). Replaces a copy Xcode installed and keeps its data. Only works for apps your team owns."
                                  : "Off: Loadside adds your team ID, so it installs next to any copy from Xcode or the App Store.")
@@ -395,7 +437,7 @@ struct InstallSheet: View {
         var changed: [String] = []
         if options.displayName != nil { changed.append("name") }
         if options.bundleId != nil { changed.append("bundle ID") }
-        if options.exactBundleId { changed.append("own bundle ID") }
+        if options.exactBundleId, exactTouched { changed.append("own bundle ID") }
         if options.extensions != .registerAll { changed.append("extensions") }
         if !options.inject.isEmpty { changed.append("\(options.inject.count) tweak\(options.inject.count == 1 ? "" : "s")") }
         if !options.autoRefresh { changed.append("no auto-refresh") }
@@ -623,7 +665,7 @@ struct InstallSheet: View {
         var ghToAttach = github
         ghToAttach?.policy = githubPolicy
         jobId = await store.run {
-            try await store.install(InstallParams(path: staged, deviceUdid: target, options: options, exportPath: nil, install: true, github: ghToAttach))
+            try await store.install(InstallParams(path: staged, deviceUdid: target, options: submittedOptions, exportPath: nil, install: true, github: ghToAttach, autoBundleId: !exactTouched))
         }
         if let jobId { store.unstageWhenDone(job: jobId, paths: inputs) }
     }
@@ -641,7 +683,7 @@ struct InstallSheet: View {
         let inputs = stagedInputs
         store.forgetStaged(job: jobId)
         jobId = await store.run {
-            try await store.install(InstallParams(path: staged, deviceUdid: deviceUdid.isEmpty ? nil : deviceUdid, options: options, exportPath: staging.path, install: false))
+            try await store.install(InstallParams(path: staged, deviceUdid: deviceUdid.isEmpty ? nil : deviceUdid, options: submittedOptions, exportPath: staging.path, install: false, autoBundleId: !exactTouched))
         }
         if let jobId {
             store.expectExport(job: jobId, to: out)

@@ -213,4 +213,8 @@ pub struct InstallParams {
     /// Optional GitHub release source to attach to the installed app record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<crate::state::GitHubSource>,
+    /// Choose `options.exact_bundle_id` automatically: on when the account
+    /// already has all of the app's own App IDs, or as a copy Loadside
+    /// already tracks was signed.
+    pub auto_bundle_id: bool,
 }

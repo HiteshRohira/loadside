@@ -432,6 +432,8 @@ struct InstallParams: Encodable {
     var exportPath: String?
     var install: Bool
     var github: GitHubSource? = nil
+    /// Let the daemon choose whether to keep the app's own bundle IDs.
+    var autoBundleId: Bool = false
 }
 
 struct JobRef: Decodable { var jobId: String }

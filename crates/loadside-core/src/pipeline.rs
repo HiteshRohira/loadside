@@ -22,7 +22,7 @@ use crate::{
     errors::RcExt,
     ipa, paths, profile,
     protocol::Failure,
-    state::{AppIdUse, ExtensionsMode, InstallOptions},
+    state::{AppIdUse, AppRecord, ExtensionsMode, InstallOptions},
 };
 
 /// (stage, fraction 0..=1)
@@ -103,6 +103,12 @@ impl AppIdPlan {
         self.available.is_none_or(|a| self.new.len() as i64 <= a.max(0))
     }
 
+    /// Not exact mode, but the (free) account already has every one of the
+    /// app's own App IDs, so signing with those registers nothing.
+    pub fn prefers_exact(&self) -> bool {
+        self.available.is_some() && self.exact_would_need == Some(0)
+    }
+
     /// One line for the job log / CLI.
     pub fn summary(&self) -> String {
         let avail = match (self.available, self.max) {
@@ -142,7 +148,7 @@ impl AppIdPlan {
         if !refresh && !self.exact_would_reuse.is_empty() {
             if let Some(k) = self.exact_would_need.filter(|k| (*k as i64) <= avail) {
                 hint.push(format!(
-                    "Your team already has App IDs for the app's own bundle IDs ({}). Install with --exact-bundle-id to reuse them ({k} new needed).",
+                    "Your team already has App IDs for the app's own bundle IDs ({}). Install with --exact-bundle-id to reuse them ({k} new needed); that replaces a copy from Xcode, but is a separate app from one Loadside installed with the team ID added.",
                     self.exact_would_reuse.join(", ")
                 ));
             }
@@ -160,6 +166,18 @@ impl AppIdPlan {
         }
         Failure::new("app_id_limit", msg).with_hint(hint.join(" "))
     }
+}
+
+/// How an app Loadside already tracks was signed: installing it again must
+/// keep that bundle ID, or it'd be a second copy without the app's data.
+/// `udid` None (no device picked yet) looks at every device.
+pub fn tracked_exact(apps: &[AppRecord], original_bundle_id: &str, team_id: &str, udid: Option<&str>) -> Option<bool> {
+    apps.iter()
+        .filter(|a| a.original_bundle_id == original_bundle_id && a.options.bundle_id.as_deref().is_none_or(|b| b.trim().is_empty()))
+        .filter(|a| udid.is_none_or(|u| a.device_udid == u))
+        .filter(|a| a.options.exact_bundle_id || a.team_id == team_id)
+        .max_by_key(|a| a.last_refreshed_at.unwrap_or(a.installed_at))
+        .map(|a| a.options.exact_bundle_id)
 }
 
 /// Compare what signing needs with what the account has.
@@ -339,7 +357,7 @@ pub async fn run(
                 ),
             )
             .with_hint(format!(
-                "The profile grants {}. Nothing was installed. Check that the group belongs to this team (build the app once in Xcode with this Apple ID), or install without --exact-bundle-id.",
+                "The profile grants {}. Nothing was installed. Check that the group belongs to this team (build the app once in Xcode with this Apple ID), or install with --suffix-bundle-id.",
                 if granted.is_empty() { "no app groups".to_string() } else { granted.join(", ") }
             ))
             .into());
@@ -575,6 +593,45 @@ mod tests {
         let f = p.failure(true, true);
         assert!(!f.hint.as_deref().unwrap().contains("--exact-bundle-id"));
         assert!(f.hint.as_deref().unwrap().contains("retries"));
+    }
+
+    #[test]
+    fn a_tracked_app_keeps_the_bundle_id_it_was_signed_with() {
+        let rec = |exact: bool, udid: &str, team: &str, at: i64| AppRecord {
+            original_bundle_id: "com.x.outpost".into(),
+            options: InstallOptions { exact_bundle_id: exact, ..Default::default() },
+            device_udid: udid.into(),
+            team_id: team.into(),
+            installed_at: at,
+            ..Default::default()
+        };
+        let pick = |apps: &[AppRecord], udid| tracked_exact(apps, "com.x.outpost", "TEAM", udid);
+        assert_eq!(pick(&[], Some("A")), None);
+        assert_eq!(pick(&[rec(false, "A", "TEAM", 1)], Some("A")), Some(false));
+        assert_eq!(pick(&[rec(true, "A", "TEAM", 1)], Some("A")), Some(true));
+        // Another device's copy doesn't decide, unless no device is picked.
+        assert_eq!(pick(&[rec(false, "B", "TEAM", 1)], Some("A")), None);
+        assert_eq!(pick(&[rec(false, "B", "TEAM", 1)], None), Some(false));
+        // Signed by another team: that copy can't be updated in place anyway.
+        assert_eq!(pick(&[rec(false, "A", "OTHER", 1)], Some("A")), None);
+        // Both copies: the one used last.
+        assert_eq!(pick(&[rec(false, "A", "TEAM", 1), rec(true, "A", "TEAM", 2)], Some("A")), Some(true));
+        // A custom bundle ID is a different app.
+        let mut custom = rec(false, "A", "TEAM", 1);
+        custom.options.bundle_id = Some("com.me.copy".into());
+        assert_eq!(pick(&[custom], Some("A")), None);
+    }
+
+    #[test]
+    fn own_bundle_ids_are_kept_only_when_all_are_registered() {
+        let keeps = |ids: &[&str]| plan_app_ids(&outpost(), &InstallOptions::default(), "TEAM", &list(ids, 5), 100).prefers_exact();
+        assert!(keeps(&["com.x.outpost", "com.x.outpost.share"]));
+        assert!(!keeps(&["com.x.outpost"]));
+        assert!(!keeps(&[]));
+        // Paid accounts have no App ID budget to save.
+        let mut l = list(&["com.x.outpost", "com.x.outpost.share"], 5);
+        l.available_quantity = None;
+        assert!(!plan_app_ids(&outpost(), &InstallOptions::default(), "TEAM", &l, 100).prefers_exact());
     }
 
     #[tokio::test(start_paused = true)]

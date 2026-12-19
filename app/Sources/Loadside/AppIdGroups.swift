@@ -65,7 +65,7 @@ extension Store {
     }
 
     /// How the free-account App ID budget works (tooltips and footers).
-    static let appIdBudgetHelp = "Free Apple IDs can have 10 App IDs at a time, and Apple deletes each one 7 days after it's created. A new app uses one, plus one for each widget or other extension. Refreshing reuses an app's App IDs while they last; once they've expired, the next refresh registers them again. So each app uses its App IDs about once a week."
+    static let appIdBudgetHelp = "Free Apple IDs can have 10 App IDs at a time, and Apple deletes each one 7 days after it's created. A new app uses one, plus one for each widget or other extension. Refreshing reuses an app's App IDs while they last; once they've expired, the next refresh registers them again. By default that's about every 10 days for each app."
 
     /// What the next refresh of `app` does with its App IDs, if known.
     func renewal(for app: AppRecord) -> AppIdRenewal? {

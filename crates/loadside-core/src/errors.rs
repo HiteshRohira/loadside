@@ -181,11 +181,11 @@ pub fn classify(detail: &str, dev_code: Option<i64>, auth_code: Option<i64>) -> 
     }
     if has(&t, &["is not available"]) && has(&t, &["identifier", "app id"]) {
         return f("bundle_id_unavailable", "Apple won't register this bundle ID for your team: another developer team already owns it.",
-            "Exact bundle IDs only work for IDs your team owns (for example apps you build in Xcode with this Apple ID). Install without --exact-bundle-id, or pick your own with --bundle-id.");
+            "Exact bundle IDs only work for IDs your team owns (for example apps you build in Xcode with this Apple ID). Install with --suffix-bundle-id, or pick your own with --bundle-id.");
     }
     if has(&t, &["app group"]) && has(&t, &["failed to find or create", "failed to assign", "failed to add developer app group", "failed to list developer app groups"]) {
         return f("app_group_failed", "Apple wouldn't set up the app's App Group for this team.",
-            "With --exact-bundle-id the app's own group (from its entitlements) is used as named, so it must belong to this team (Xcode registers it when you build the app with this Apple ID). Check the group name in the app's entitlements, or install without --exact-bundle-id.");
+            "When an app keeps its own bundle ID, its own group (from its entitlements) is used as named, so it must belong to this team (Xcode registers it when you build the app with this Apple ID). Check the group name in the app's entitlements, or install with --suffix-bundle-id.");
     }
     if has(&t, &["not enough available app ids", "maximum app id", "app id limit", "you may create up to 10 app ids"])
         || matches!(dev_code, Some(9400..=9402))
@@ -400,7 +400,7 @@ pub fn cli_steps(code: &str) -> &'static [&'static str] {
             "loadside install <IPA> --extensions strip   # or --extensions reuse",
         ],
         "bundle_id_unavailable" | "app_group_failed" | "app_group_missing" | "exact_bundle_id_unsupported" => {
-            &["loadside app-ids", "loadside install <IPA>   # without --exact-bundle-id"]
+            &["loadside app-ids", "loadside install <IPA> --suffix-bundle-id   # a separate copy, as <bundle id>.<TEAMID>"]
         }
         "free_app_limit" => &["loadside apps", "loadside remove <APP_ID> --uninstall"],
         "session_expired" | "needs_login" | "needs_2fa" | "needs_interaction" | "bad_credentials" | "login_cancelled" | "bad_2fa_code"

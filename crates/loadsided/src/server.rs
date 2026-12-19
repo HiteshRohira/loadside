@@ -216,7 +216,9 @@ async fn dispatch(engine: &Arc<Engine>, method: &str, p: Value) -> Result<Value,
             let path = PathBuf::from(s(&p, "path")?);
             let opts: loadside_core::state::InstallOptions = serde_json::from_value(p.get("options").cloned().unwrap_or(json!({})))
                 .map_err(|e| Failure::new("bad_request", format!("invalid options: {e}")))?;
-            engine.plan(&path, &opts).await
+            let auto = p.get("auto_bundle_id").and_then(Value::as_bool).unwrap_or(false);
+            let udid = p.get("device_udid").and_then(Value::as_str).filter(|u| !u.is_empty());
+            engine.plan(&path, &opts, auto, udid).await
         }
         "install" => {
             let params: InstallParams = serde_json::from_value(p).map_err(|e| Failure::new("bad_request", e.to_string()))?;

@@ -702,13 +702,13 @@ pub fn prepare(src: &Path, work: &Path, opts: &InstallOptions) -> Result<Prepare
     if opts.exact_bundle_id {
         if receives_signing_key(&app_dir, &final_id) {
             return Err(Failure::new("exact_bundle_id_unsupported", "AltStore, SideStore, StikStore and LiveContainer can't keep their own bundle ID.")
-                .with_hint("They refresh themselves with the team-suffixed ID Loadside gives them. Install without --exact-bundle-id.")
+                .with_hint("They refresh themselves with the team-suffixed ID Loadside gives them. Install with --suffix-bundle-id.")
                 .into());
         }
         app_groups = declared_app_groups(&app_dir);
         if app_groups.iter().any(|g| !valid_bundle_id(g)) {
             return Err(Failure::new("invalid_app_group", format!("The app declares an invalid app group ({}).", app_groups.join(", ")))
-                .with_hint("Fix the app group in the app's entitlements and rebuild it, or install without --exact-bundle-id.")
+                .with_hint("Fix the app group in the app's entitlements and rebuild it, or install with --suffix-bundle-id.")
                 .into());
         }
     }
