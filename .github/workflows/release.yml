@@ -1,0 +1,98 @@
+# Push a tag like v0.1.0 (matching `version` in Cargo.toml) to publish a
+# release. The tag's message becomes the release notes. Running it by hand only
+# builds and tests, and keeps the zip as a workflow artifact.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+env:
+  ZIP: Loadside-macOS-arm64.zip
+
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --locked --workspace
+
+  build:
+    # The macOS 26 SDK is needed for Liquid Glass.
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check that the tag matches the version
+        if: github.ref_type == 'tag'
+        run: |
+          version="$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)"/\1/')"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match version $version in Cargo.toml"
+            exit 1
+          fi
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Build Loadside.app
+        env:
+          # No Developer ID certificate, so the app is ad-hoc signed and not notarized.
+          LOADSIDE_SIGN_IDENTITY: "-"
+        run: ./scripts/build-app.sh
+      - name: Check and package
+        run: |
+          codesign --verify --deep --strict dist/Loadside.app
+          for b in Loadside loadsided loadside-cli; do
+            lipo dist/Loadside.app/Contents/MacOS/$b -verify_arch arm64
+          done
+          dist/Loadside.app/Contents/MacOS/loadside-cli --version
+          ditto -c -k --keepParent dist/Loadside.app "$ZIP"
+          shasum -a 256 "$ZIP" | tee "$ZIP.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Loadside
+          path: |
+            ${{ env.ZIP }}
+            ${{ env.ZIP }}.sha256
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [test, build]
+    runs-on: macos-26
+    timeout-minutes: 10
+    permissions:
+      contents: write # create the release
+      actions: read # download the build
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download the build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "$GITHUB_RUN_ID" --name Loadside
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shasum -a 256 -c "$ZIP.sha256"
+          # checkout fetches only the commit; get the tag itself for its message.
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          {
+            echo "For Macs with Apple silicon, macOS 14 or later. The app isn't notarized by Apple, so macOS blocks it the first time: [how to install it](https://github.com/$GITHUB_REPOSITORY#install)."
+            echo
+            if [ "$(git cat-file -t "$GITHUB_REF_NAME")" = tag ]; then
+              git tag -l --format='%(contents)' "$GITHUB_REF_NAME"
+            fi
+          } > notes.md
+          gh release create "$GITHUB_REF_NAME" "$ZIP" "$ZIP.sha256" --verify-tag --title "Loadside $GITHUB_REF_NAME" --notes-file notes.md

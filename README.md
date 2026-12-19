@@ -2,7 +2,7 @@
 
 # Loadside
 
-A Sideloadly-style IPA sideloader for macOS: sign iOS apps with your (free or paid) Apple ID and install them over USB or Wi-Fi, then keep them signed in the background. **No Xcode required.**
+A Sideloadly-style IPA sideloader for macOS: sign iOS apps with your (free or paid) Apple ID and install them over USB or Wi-Fi, then keep them signed in the background. USB installs don't need Xcode; [Wi-Fi may](#wi-fi).
 
 <p align="center"><img src="docs/screenshots/main-devices.png" width="720" alt="Loadside main window"></p>
 
@@ -12,13 +12,43 @@ A Sideloadly-style IPA sideloader for macOS: sign iOS apps with your (free or pa
 
 ## Install
 
+Needs macOS 14 or later. No paid Apple developer membership is required.
+
+### Download (Apple silicon)
+
+1. Download [Loadside-macOS-arm64.zip](https://github.com/HiteshRohira/loadside/releases/latest/download/Loadside-macOS-arm64.zip), unzip it and move `Loadside.app` to your Applications folder.
+2. The app isn't notarized (that takes a paid Apple developer account), so macOS blocks a downloaded copy. If you trust it, allow the app and its background service, then open it:
+
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/Loadside.app
+   open /Applications/Loadside.app
+   ```
+
+3. For the `loadside` command (optional), link it somewhere on your `PATH`:
+
+   ```bash
+   mkdir -p ~/.local/bin
+   ln -sf /Applications/Loadside.app/Contents/MacOS/loadside-cli ~/.local/bin/loadside
+   ```
+
+To update, quit Loadside, replace the app, repeat step 2 and run `loadside daemon restart`. macOS asks for Keychain access again after each update.
+
+### Build from source
+
+On an Intel Mac, or if you'd rather build it yourself. You need [Rust](https://rustup.rs) and Apple's command-line tools or Xcode, version 26 or later:
+
 ```bash
+xcode-select --install                                          # Apple's command-line tools
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh  # Rust; open a new terminal afterwards
+
+git clone https://github.com/HiteshRohira/loadside.git
+cd loadside
 ./scripts/install.sh        # builds everything, installs ~/Applications/Loadside.app,
                             # links ~/.local/bin/loadside, registers the LaunchAgent
 open ~/Applications/Loadside.app
 ```
 
-Requires the Rust toolchain and the Xcode command-line tools (for `swift build`). The Xcode IDE and an Apple developer membership are not needed.
+To update, run `git pull` and `./scripts/install.sh` again.
 
 The build signs with the first code-signing certificate in your Keychain (an "Apple Development" one from Xcode works) so the Keychain remembers "Always Allow" across rebuilds; set `LOADSIDE_SIGN_IDENTITY` to pick one, or `-` for ad-hoc signing (macOS then asks again for Keychain access after every rebuild).
 
@@ -47,6 +77,8 @@ Two-factor codes are entered in the app (or with `loadside login` in the termina
 ## Wi-Fi
 
 Loadside uses macOS's own Wi-Fi sync: with **"Show this iPhone when on Wi-Fi"** on, the device appears over Wi-Fi whenever it's on the same network as this Mac, and installs and refreshes work without the cable. Turn it on from the setup guide, Settings → Devices → **Turn On Wi-Fi Sync**, or `loadside wifi-sync` (needs the cable once).
+
+**Newer iOS and macOS versions need Xcode for this.** There (seen with iOS 27 and macOS 27), macOS no longer offers the iPhone through Wi-Fi sync, so Loadside uses Apple's `devicectl`, which comes with Xcode. If your iPhone only shows up over USB, install Xcode and open it once. USB works without it.
 
 ## CLI
 
@@ -130,6 +162,16 @@ cargo run -p loadside-core --example probe_anisette   # connectivity check
 LOADSIDE_HOME=/tmp/lh LOADSIDE_SOCKET=/tmp/lsd.sock cargo run -p loadsided -- -f
 LOADSIDE_SOCKET=/tmp/lsd.sock ./scripts/dev/run.sh
 ```
+
+### Releasing
+
+Set `version` in `Cargo.toml`, commit, then push a matching tag. Its message becomes the release notes, and [the workflow](.github/workflows/release.yml) tests, builds and publishes the zip:
+
+```bash
+git tag -a v0.1.0 && git push origin v0.1.0
+```
+
+To try a build without publishing, run the Release workflow by hand from the Actions tab.
 
 ## Credits
 
