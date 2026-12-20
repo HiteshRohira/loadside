@@ -156,6 +156,7 @@ struct AccountSettings: View {
     private func renewalNote(_ app: AppRecord, _ a: AppIdSummary, short: Bool = false) -> String {
         let prefix = short ? "" : "Refreshed by Loadside · "
         guard store.account?.isFree != false, let r = store.renewal(for: app) else { return short ? "refreshed by Loadside" : "Refreshed by Loadside" }
+        if r.onDevice == false { return short ? "not on the device" : "Not on the device, so not refreshed" }
         if r.reregister.contains(a.identifier) {
             let when = r.nextRefreshAt.map { " (\(Fmt.rel($0)))" } ?? ""
             return prefix + "next refresh\(when) registers it again"

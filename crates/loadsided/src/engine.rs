@@ -14,7 +14,7 @@ use loadside_core::{
     config::Config,
     device::{self, AttachedDevice, DeviceInfo},
     errors, ipa, paths,
-    pipeline::{self, CertChooser},
+    pipeline::{self, CertChooser, KeepReason},
     protocol::{Event, Failure, InstallParams, JobInfo, JobKind, JobStatus, Snapshot},
     secrets,
     state::{AppRecord, InstallOptions, State},
@@ -364,6 +364,10 @@ impl Engine {
         let teams: Vec<_> = session.team_summaries();
         {
             let mut st = self.state.lock().unwrap();
+            // Another account or team: its App ID headroom isn't known yet.
+            if st.account.as_ref().is_none_or(|a| a.email != info.email || a.team_id != info.team_id) {
+                *self.app_id_budget.lock().unwrap() = None;
+            }
             st.account = Some(info.clone());
             // Apps that were waiting on this sign-in can retry right away.
             for a in st.apps.iter_mut() {
@@ -586,16 +590,25 @@ impl Engine {
 
     /// What installing `path` with `options` would cost in App IDs
     /// (prepares the IPA and lists App IDs; registers nothing).
-    /// `auto_bundle_id` picks the bundle ID mode as an install would.
+    /// `auto_bundle_id` picks the bundle ID mode as an install would. Someone
+    /// asked for this, so it may prompt for a 2FA code, also as an install would.
     pub async fn plan(self: &Arc<Self>, path: &Path, options: &InstallOptions, auto_bundle_id: bool, udid: Option<&str>) -> Result<Value, Failure> {
         if !path.exists() {
             return Err(f("file_not_found", "The IPA file doesn't exist."));
         }
         let mut options = options.clone();
-        if auto_bundle_id {
-            options.exact_bundle_id = self.choose_exact(path, &options, udid, false).await?;
+        let mut keep = None;
+        if auto_bundle_id && !options.exact_bundle_id {
+            keep = self.choose_exact(path, &options, udid, true).await?;
+            options.exact_bundle_id = keep.is_some();
         }
-        let plan = self.plan_with(path, &options, false).await?;
+        let plan = match self.plan_with(path, &options).await {
+            Err(fl) if keep.is_some_and(|k| k.falls_back(&fl)) => {
+                options.exact_bundle_id = false;
+                self.plan_with(path, &options).await?
+            }
+            r => r?,
+        };
         let mut v = json!(plan);
         v["exact_bundle_id"] = json!(options.exact_bundle_id);
         // In words, so a script or agent needn't know what the mode means.
@@ -607,9 +620,9 @@ impl Engine {
         Ok(v)
     }
 
-    async fn plan_with(self: &Arc<Self>, path: &Path, options: &InstallOptions, interactive: bool) -> Result<pipeline::Plan, Failure> {
+    async fn plan_with(self: &Arc<Self>, path: &Path, options: &InstallOptions) -> Result<pipeline::Plan, Failure> {
         let (p, o) = (path.to_path_buf(), options.clone());
-        self.with_session_as(interactive, move |mut s| {
+        self.with_session_as(true, move |mut s| {
             let (p, o) = (p.clone(), o.clone());
             async move { pipeline::plan(&mut s, &p, &o).await }
         })
@@ -620,30 +633,32 @@ impl Engine {
     /// IDs: as the copy Loadside already tracks, else only when the account
     /// already has all of them (Xcode registered them, say), so it costs no
     /// App IDs. Never switches a tracked app: that'd be a second copy.
-    async fn choose_exact(self: &Arc<Self>, path: &Path, options: &InstallOptions, udid: Option<&str>, interactive: bool) -> Result<bool, Failure> {
+    /// Doesn't unpack the IPA, so signing can still find that the app can't
+    /// keep its IDs: see `KeepReason::falls_back`.
+    async fn choose_exact(self: &Arc<Self>, path: &Path, options: &InstallOptions, udid: Option<&str>, interactive: bool) -> Result<Option<KeepReason>, Failure> {
         // A custom bundle ID isn't the app's own.
-        if options.exact_bundle_id || options.bundle_id.as_deref().is_some_and(|b| !b.trim().is_empty()) {
-            return Ok(options.exact_bundle_id);
+        if options.bundle_id.as_deref().is_some_and(|b| !b.trim().is_empty()) {
+            return Ok(None);
         }
         let p = path.to_path_buf();
-        let original = tokio::task::spawn_blocking(move || ipa::inspect(&p).ok().map(|i| i.bundle_id)).await.ok().flatten();
-        if let Some(original) = original {
+        // An unreadable IPA: signing it says what's wrong.
+        let Some(info) = tokio::task::spawn_blocking(move || ipa::inspect(&p).ok()).await.ok().flatten() else { return Ok(None) };
+        {
             let st = self.state.lock().unwrap();
             let team = st.account.as_ref().and_then(|a| a.team_id.clone()).unwrap_or_default();
-            if let Some(exact) = pipeline::tracked_exact(&st.apps, &original, &team, udid) {
-                return Ok(exact);
+            if let Some(exact) = pipeline::tracked_exact(&st.apps, &info.bundle_id, &team, udid) {
+                return Ok(exact.then_some(KeepReason::Tracked));
             }
         }
-        if !self.plan_with(path, options, interactive).await?.app_ids.prefers_exact() {
-            return Ok(false);
-        }
-        // Some apps can't keep their own IDs (AltStore and the like).
-        let exact = InstallOptions { exact_bundle_id: true, ..options.clone() };
-        match self.plan_with(path, &exact, interactive).await {
-            Ok(_) => Ok(true),
-            Err(fl) if matches!(fl.code.as_str(), "exact_bundle_id_unsupported" | "invalid_app_group") => Ok(false),
-            Err(fl) => Err(fl),
-        }
+        let (team, list) = self
+            .with_session_as(interactive, |mut s| async move {
+                let list = account::list_app_ids(&mut s).await?;
+                Ok((s.team.team_id.clone(), list))
+            })
+            .await?;
+        let info = ipa::with_prepared_ids(&info, options);
+        let plan = pipeline::plan_app_ids(&info, options, &team, &list, loadside_core::now());
+        Ok(plan.prefers_exact().then_some(KeepReason::Registered))
     }
 
     pub async fn delete_app_id(self: &Arc<Self>, id: &str) -> Result<Value, Failure> {
@@ -1104,20 +1119,18 @@ impl Engine {
         };
 
         let mut resolved = p.clone();
+        let mut keep = None;
         if p.auto_bundle_id && !p.options.exact_bundle_id {
             let progress = self.progress_for(job_id);
             progress("Checking App IDs", 0.01);
-            resolved.options.exact_bundle_id = self.choose_exact(&src, &p.options, udid.as_deref(), !background).await?;
-            if resolved.options.exact_bundle_id {
-                progress("Keeping the app's own bundle ID (replaces a copy from Xcode, keeps its data)", 0.02);
-                self.update_job(job_id, |j| {
-                    j.warnings.push(
-                        "Kept the app's own bundle ID, because its App IDs are already on your account. It replaces a copy installed by Xcode and keeps that copy's data.".into(),
-                    )
-                });
+            keep = self.choose_exact(&src, &p.options, udid.as_deref(), !background).await?;
+            resolved.options.exact_bundle_id = keep.is_some();
+            if let Some(k) = keep {
+                progress("Keeping the app's own bundle ID", 0.02);
+                self.update_job(job_id, |j| j.warnings.push(k.note().into()));
             }
         }
-        let p = &resolved;
+        let mut p = &resolved;
 
         let ipa_id = if install {
             let s2 = src.clone();
@@ -1153,21 +1166,37 @@ impl Engine {
 
         let export = p.export_path.as_ref().map(PathBuf::from);
         let target = udid.as_deref().map(|u| self.target(u));
-        let outcome = self
-            .sign_with_retry(
-                || pipeline::Request {
-                    source: &src,
-                    options: &p.options,
-                    device: target.as_ref(),
-                    export_to: export.as_deref(),
-                    install,
-                    expect_bundle_id: None,
+        let sign = |options: &InstallOptions| {
+            let (options, target, export, src) = (options.clone(), &target, &export, &src);
+            async move {
+                self.sign_with_retry(
+                    || pipeline::Request {
+                        source: src,
+                        options: &options,
+                        device: target.as_ref(),
+                        export_to: export.as_deref(),
+                        install,
+                        expect_bundle_id: None,
+                        background,
+                    },
+                    job_id,
                     background,
-                },
-                job_id,
-                background,
-            )
-            .await;
+                )
+                .await
+            }
+        };
+        let mut outcome = sign(&p.options).await;
+        let suffixed;
+        if let (Some(k), Err(fl)) = (keep, &outcome) {
+            if k.falls_back(fl) {
+                info!("Can't keep the app's own bundle ID ({}); adding the team ID instead", fl.code);
+                self.update_job(job_id, |j| j.warnings.retain(|w| w != k.note()));
+                let options = InstallOptions { exact_bundle_id: false, ..p.options.clone() };
+                suffixed = InstallParams { options, ..p.clone() };
+                p = &suffixed;
+                outcome = sign(&p.options).await;
+            }
+        }
         let outcome = match outcome {
             Ok(o) => o,
             Err(fl) => {

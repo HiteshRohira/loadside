@@ -51,6 +51,8 @@ pub struct Renewal {
     /// App IDs that will be gone by then, so that refresh registers them
     /// again (without auto-refresh: the ones that already expired).
     pub reregister: Vec<String>,
+    /// Some(false): it was deleted from the device, so nothing refreshes it.
+    pub on_device: Option<bool>,
 }
 
 /// When the next automatic refresh of `a` is due, as `due_apps` decides it.
@@ -83,6 +85,7 @@ pub fn renewals(apps: &[AppRecord], auto_refresh: bool, threshold_hours: u32, no
                     .filter(|i| i.expires_at.is_some_and(|e| e <= by))
                     .map(|i| i.identifier.clone())
                     .collect(),
+                on_device: a.on_device,
             }
         })
         .collect()

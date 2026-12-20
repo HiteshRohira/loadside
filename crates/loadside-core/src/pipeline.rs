@@ -155,7 +155,8 @@ impl AppIdPlan {
         }
         // Stripping extensions leaves just the app's own App ID to find.
         let app_only = usize::from(self.new.first() == self.needed.first());
-        if self.needed.len() > 1 && (app_only as i64) <= avail {
+        // `refresh` has no such option: it signs the app as it was installed.
+        if !refresh && self.needed.len() > 1 && (app_only as i64) <= avail {
             hint.push(format!(
                 "Leaving extensions out (--extensions strip) needs {}.",
                 if app_only == 0 { "no new App IDs" } else { "only 1 new App ID" }
@@ -165,6 +166,33 @@ impl AppIdPlan {
             hint.push("Loadside retries on its own; it works again once enough App IDs have expired.".into());
         }
         Failure::new("app_id_limit", msg).with_hint(hint.join(" "))
+    }
+}
+
+/// Why an install that didn't say keeps the app's own bundle IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeepReason {
+    /// Loadside already signs this app that way.
+    Tracked,
+    /// The account already has all of its App IDs.
+    Registered,
+}
+
+impl KeepReason {
+    /// What the job tells the user.
+    pub fn note(self) -> &'static str {
+        match self {
+            KeepReason::Tracked => "Kept the app's own bundle ID, because that's how Loadside already signs this app. It updates a copy on the device in place and keeps its data.",
+            KeepReason::Registered => "Kept the app's own bundle ID, because its App IDs are already on your account. It replaces a copy installed by Xcode and keeps that copy's data.",
+        }
+    }
+
+    /// Whether `fl` means this app can't keep its own IDs (AltStore and the
+    /// like), so an automatic choice should add the team ID instead. Both
+    /// are reported before anything is registered. A tracked app never
+    /// switches: that'd be a second copy.
+    pub fn falls_back(self, fl: &Failure) -> bool {
+        self == KeepReason::Registered && matches!(fl.code.as_str(), "exact_bundle_id_unsupported" | "invalid_app_group")
     }
 }
 
@@ -593,6 +621,20 @@ mod tests {
         let f = p.failure(true, true);
         assert!(!f.hint.as_deref().unwrap().contains("--exact-bundle-id"));
         assert!(f.hint.as_deref().unwrap().contains("retries"));
+        // One slot would fit the app alone, but `refresh` can't strip extensions.
+        assert!(!f.hint.as_deref().unwrap().contains("--extensions"));
+        assert!(p.failure(false, false).hint.as_deref().unwrap().contains("--extensions strip"));
+    }
+
+    #[test]
+    fn only_a_new_app_falls_back_to_the_team_id() {
+        let cant = Failure::new("exact_bundle_id_unsupported", "x");
+        assert!(KeepReason::Registered.falls_back(&cant));
+        assert!(KeepReason::Registered.falls_back(&Failure::new("invalid_app_group", "x")));
+        assert!(!KeepReason::Registered.falls_back(&Failure::new("app_id_limit", "x")));
+        assert!(!KeepReason::Tracked.falls_back(&cant));
+        // A tracked app's App IDs may have expired: don't claim they're there.
+        assert!(!KeepReason::Tracked.note().contains("on your account"));
     }
 
     #[test]

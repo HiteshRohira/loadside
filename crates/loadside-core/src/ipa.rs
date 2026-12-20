@@ -498,6 +498,44 @@ pub fn signed_bundle_ids(info: &IpaInfo, opts: &InstallOptions, team_id: &str) -
     ids
 }
 
+/// `info` (from `inspect`) with the bundle IDs `prepare` would give it, so
+/// what signing needs can be worked out without unpacking the IPA.
+pub fn with_prepared_ids(info: &IpaInfo, opts: &InstallOptions) -> IpaInfo {
+    let mut out = info.clone();
+    if let Some(id) = opts.bundle_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        out.bundle_id = id.to_string();
+    }
+    let mut used = vec![out.bundle_id.clone()];
+    for b in out.sub_bundles.iter_mut().filter(|b| b.kind == "extension") {
+        b.bundle_id = prepared_extension_id(&b.bundle_id, &info.bundle_id, &out.bundle_id, &used);
+        used.push(b.bundle_id.clone());
+    }
+    out
+}
+
+/// The ID `prepare` gives an extension: under the app's (possibly new)
+/// bundle ID, and different from those already `used`.
+fn prepared_extension_id(id: &str, original_id: &str, new_id: &str, used: &[String]) -> String {
+    let mut fixed = if let Some(rest) = id.strip_prefix(&format!("{original_id}.")) {
+        format!("{new_id}.{rest}")
+    } else if id.starts_with(&format!("{new_id}.")) {
+        id.to_string()
+    } else {
+        let last = id.rsplit('.').next().unwrap_or("ext");
+        format!("{new_id}.{last}")
+    };
+    // Two extensions must never end up with the same ID.
+    if used.contains(&fixed) {
+        let base = fixed.clone();
+        let mut n = 2;
+        while used.contains(&fixed) {
+            fixed = format!("{base}{n}");
+            n += 1;
+        }
+    }
+    fixed
+}
+
 /// App groups declared by the app and its extensions: from their code
 /// signatures' entitlements, else (unsigned builds) from `group.` values in
 /// their Info.plist files.
@@ -648,23 +686,7 @@ pub fn prepare(src: &Path, work: &Path, opts: &InstallOptions) -> Result<Prepare
             }
             let mut d = read_plist(&p)?;
             let Some(id) = plist_str(&d, "CFBundleIdentifier") else { continue };
-            let mut fixed = if let Some(rest) = id.strip_prefix(&format!("{original_id}.")) {
-                format!("{new_id}.{rest}")
-            } else if id.starts_with(&format!("{new_id}.")) {
-                id.clone()
-            } else {
-                let last = id.rsplit('.').next().unwrap_or("ext");
-                format!("{new_id}.{last}")
-            };
-            // Two extensions must never end up with the same ID.
-            if used_ids.contains(&fixed) {
-                let base = fixed.clone();
-                let mut n = 2;
-                while used_ids.contains(&fixed) {
-                    fixed = format!("{base}{n}");
-                    n += 1;
-                }
-            }
+            let fixed = prepared_extension_id(&id, &original_id, &new_id, &used_ids);
             if fixed != id && !id.starts_with(&format!("{original_id}.")) {
                 warnings.push(format!("Extension {id} renamed to {fixed} (it didn't share the app's bundle ID prefix)."));
             }
@@ -1142,6 +1164,22 @@ mod tests {
 
         let reuse = InstallOptions { exact_bundle_id: true, extensions: ExtensionsMode::ReuseMain, ..Default::default() };
         assert_eq!(signed_bundle_ids(&p.info, &reuse, "TEAM"), vec!["com.example.demo"]);
+    }
+
+    #[test]
+    fn ids_worked_out_without_unpacking_match_the_prepared_app() {
+        let dir = tempfile::tempdir().unwrap();
+        // Its extension (com.other.widget) gets renamed.
+        let ipa = fake_ipa(dir.path());
+        let custom = InstallOptions { bundle_id: Some("com.me.demo".into()), ..Default::default() };
+        for (n, opts) in [InstallOptions::default(), InstallOptions { exact_bundle_id: true, ..Default::default() }, custom].iter().enumerate() {
+            let prepared = prepare(&ipa, &dir.path().join(format!("w{n}")), opts).unwrap().info;
+            let quick = with_prepared_ids(&inspect(&ipa).unwrap(), opts);
+            assert_eq!(signed_bundle_ids(&quick, opts, "TEAM"), signed_bundle_ids(&prepared, opts, "TEAM"));
+        }
+        // Two extensions that would get the same ID.
+        let used = vec!["com.a".to_string(), "com.a.widget".to_string()];
+        assert_eq!(prepared_extension_id("com.other.widget", "com.a", "com.a", &used), "com.a.widget2");
     }
 
     #[test]

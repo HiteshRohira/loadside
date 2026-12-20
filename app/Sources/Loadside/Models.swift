@@ -401,6 +401,8 @@ struct AppIdRenewal: Codable, Hashable, Sendable {
     var nextRefreshAt: Int?
     /// App IDs that will be gone by the next refresh, so it registers them again.
     var reregister: [String]
+    /// false: deleted from the device, so nothing refreshes it.
+    var onDevice: Bool?
 }
 
 struct CertSummary: Codable, Hashable, Identifiable, Sendable {

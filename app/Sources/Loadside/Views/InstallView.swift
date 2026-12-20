@@ -79,17 +79,23 @@ struct InstallSheet: View {
     private var autoExact: Bool {
         guard let i = inspect?.info, (options.bundleId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !Self.keyReceivers.contains(i.bundleId) else { return false }
-        let tracked = store.apps.filter { a in
-            a.originalBundleId == i.bundleId && a.deviceUdid == deviceUdid
-                && (a.options.bundleId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                && (a.options.exactBundleId || a.teamId == store.account?.teamId)
-        }
-        if let a = tracked.max(by: { ($0.lastRefreshedAt ?? $0.installedAt) < ($1.lastRefreshedAt ?? $1.installedAt) }) {
-            return a.options.exactBundleId
-        }
+        if let trackedExact { return trackedExact }
         guard store.appIds?.availableQuantity != nil else { return false }
         let registered = Set(store.appIds?.appIds.map(\.identifier) ?? [])
         return neededIdentifiers(i, exact: true).allSatisfy { registered.contains($0.identifier) }
+    }
+
+    /// How the copy Loadside already tracks was signed (pipeline.rs
+    /// `tracked_exact`). With no device connected (Export still works) every
+    /// device counts, as in the daemon.
+    private var trackedExact: Bool? {
+        guard let i = inspect?.info else { return nil }
+        let tracked = store.apps.filter { a in
+            a.originalBundleId == i.bundleId && (deviceUdid.isEmpty || a.deviceUdid == deviceUdid)
+                && (a.options.bundleId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && (a.options.exactBundleId || a.teamId == store.account?.teamId)
+        }
+        return tracked.max { ($0.lastRefreshedAt ?? $0.installedAt) < ($1.lastRefreshedAt ?? $1.installedAt) }?.options.exactBundleId
     }
 
     private func chooseExact(_ exact: Bool) {
@@ -345,7 +351,9 @@ struct InstallSheet: View {
                                     .controlSize(.small)
                             }
                         } else if options.exactBundleId, !exactTouched {
-                            Text("Keeps the app's own bundle ID. It replaces a copy installed by Xcode and keeps its data.")
+                            Text(trackedExact == true
+                                 ? "Keeps the app's own bundle ID, as Loadside already signs this app. It updates that copy and keeps its data."
+                                 : "Keeps the app's own bundle ID. It replaces a copy installed by Xcode and keeps its data.")
                                 .font(.caption).foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                             Button("Install a Separate Copy") { chooseExact(false) }

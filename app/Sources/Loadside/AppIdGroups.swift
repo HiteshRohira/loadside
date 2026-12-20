@@ -73,9 +73,10 @@ extension Store {
     }
 
     /// "Nuvio's next refresh (in 3 days) registers 2 App IDs again." for each
-    /// tracked app whose App IDs run out before its next refresh.
+    /// tracked app whose App IDs run out before its next refresh. Apps deleted
+    /// from the device aren't refreshed.
     var upcomingRenewalNotes: [String] {
-        (appIds?.renewals ?? []).filter { !$0.reregister.isEmpty }.map { r in
+        (appIds?.renewals ?? []).filter { !$0.reregister.isEmpty && $0.onDevice != false }.map { r in
             let n = r.reregister.count
             let when = r.nextRefreshAt.map { " (\(Fmt.rel($0)))" } ?? ""
             return "\(r.name)'s next refresh\(when) registers \(n) App ID\(n == 1 ? "" : "s") again."

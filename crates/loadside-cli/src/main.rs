@@ -104,8 +104,8 @@ enum Cmd {
     /// needs. It signs and registers nothing, and exits 1 if it wouldn't fit.
     ///
     /// The bundle ID is picked for you: an app Loadside already tracks keeps its
-    /// ID; a new app keeps its own if the account already has all its App IDs
-    /// (e.g. built in Xcode), else ".TEAMID" is added. Override with
+    /// ID; a new app keeps its own if a free account already has all its App
+    /// IDs (e.g. built in Xcode), else ".TEAMID" is added. Override with
     /// --exact-bundle-id or --suffix-bundle-id.
     Install {
         /// Local .ipa or .app path (omit when using --github)
@@ -131,8 +131,8 @@ enum Cmd {
         /// Keep the app's own bundle IDs (no ".TEAMID" suffix) and its own app
         /// groups, reusing App IDs the team already has (e.g. ones Xcode
         /// registered). Replaces a copy Xcode installed, keeping its data.
-        /// Remembered for refreshes and updates. On by default when the account
-        /// already has all of the app's own App IDs.
+        /// Remembered for refreshes and updates. On by default when a free
+        /// account already has all of the app's own App IDs.
         #[arg(long, visible_alias = "keep-bundle-id", conflicts_with = "suffix_bundle_id")]
         exact_bundle_id: bool,
         /// Always add ".TEAMID" to the bundle IDs, so the app installs next to a
@@ -1558,21 +1558,27 @@ fn print_renewals(renewals: &[loadside_core::budget::Renewal]) {
     }
     println!("\nApp ID renewals (Apple deletes App IDs 7 days after creation; refreshes reuse them until then):");
     for r in renewals {
-        let n = r.app_ids.len();
-        let when = match r.next_refresh_at {
-            Some(t) => format!("next refresh {} ({})", rel(t), fmt_date(t)),
-            None => "auto-refresh off".into(),
-        };
-        let line = if !r.reregister.is_empty() {
-            let k = r.reregister.len();
-            format!("registers {k} App ID{} again ({})", if k == 1 { "" } else { "s" }, r.reregister.join(", "))
-        } else if let Some(e) = r.ids_expire_at {
-            format!("reuses its {n} App ID{} (first expires {})", if n == 1 { "" } else { "s" }, rel(e))
-        } else {
-            format!("uses {n} App ID{}", if n == 1 { "" } else { "s" })
-        };
-        println!("  {}  {}: {when}, {line}", r.app_id, r.name);
+        println!("  {}", renewal_line(r));
     }
+}
+
+fn renewal_line(r: &loadside_core::budget::Renewal) -> String {
+    let n = r.app_ids.len();
+    let when = match r.next_refresh_at {
+        Some(t) => format!("next refresh {} ({}),", rel(t), fmt_date(t)),
+        // Deleted from the device: only putting it back signs it again.
+        None if r.on_device == Some(false) => format!("not on the device; `loadside refresh {} --reinstall` puts it back and", r.app_id),
+        None => "auto-refresh off,".into(),
+    };
+    let line = if !r.reregister.is_empty() {
+        let k = r.reregister.len();
+        format!("registers {k} App ID{} again ({})", if k == 1 { "" } else { "s" }, r.reregister.join(", "))
+    } else if let Some(e) = r.ids_expire_at {
+        format!("reuses its {n} App ID{} (first expires {})", if n == 1 { "" } else { "s" }, rel(e))
+    } else {
+        format!("uses {n} App ID{}", if n == 1 { "" } else { "s" })
+    };
+    format!("{}  {}: {when} {line}", r.app_id, r.name)
 }
 
 /// `install --dry-run`: what signing would cost. Returns whether it fits.
@@ -1971,6 +1977,14 @@ mod tests {
         assert!(exact.contains("--exact-bundle-id") && !exact.contains("--extensions"), "{exact}");
         let strip = cmds("Leaving extensions out (--extensions strip) needs only 1 new App ID.");
         assert!(!strip.contains("--exact-bundle-id") && strip.contains("--extensions strip"), "{strip}");
+    }
+
+    #[test]
+    fn a_deleted_app_isnt_reported_as_auto_refresh_off() {
+        let mut r = loadside_core::budget::Renewal { app_id: "a1".into(), name: "Nuvio".into(), reregister: vec!["com.x".into()], ..Default::default() };
+        assert_eq!(renewal_line(&r), "a1  Nuvio: auto-refresh off, registers 1 App ID again (com.x)");
+        r.on_device = Some(false);
+        assert_eq!(renewal_line(&r), "a1  Nuvio: not on the device; `loadside refresh a1 --reinstall` puts it back and registers 1 App ID again (com.x)");
     }
 
     #[test]
