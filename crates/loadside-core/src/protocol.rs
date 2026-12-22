@@ -183,6 +183,10 @@ pub struct Snapshot {
     pub account: Option<AccountInfo>,
     pub logged_in: bool,
     pub devices: Vec<crate::device::DeviceInfo>,
+    /// Known devices that aren't connected, and why, as far as Loadside
+    /// has looked (absent = it hasn't looked yet).
+    #[serde(default)]
+    pub missing_devices: Vec<crate::direct::MissingDevice>,
     pub apps: Vec<AppRecord>,
     pub jobs: Vec<JobInfo>,
     pub prompts: Vec<Prompt>,

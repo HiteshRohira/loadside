@@ -14,6 +14,7 @@ pub mod config;
 pub mod coredevice;
 pub mod deb;
 pub mod device;
+pub mod direct;
 pub mod errors;
 pub mod github;
 pub mod ipa;

@@ -929,11 +929,8 @@ impl Engine {
                 }
             }
             if !self.ensure_device_connected(&rec.device_udid).await {
-                return Err(f(
-                    "device_not_found",
-                    &format!("{} isn't connected.", if rec.device_name.is_empty() { "The device" } else { &rec.device_name }),
-                )
-                .with_hint(crate::checklist::NOT_CONNECTED_HINT));
+                let name = if rec.device_name.is_empty() { "The device" } else { &rec.device_name };
+                return Err(self.not_reachable(&rec.device_udid, &format!("{name} isn't connected.")));
             }
 
             self.progress_for(job_id)("Checking device", 0.01);

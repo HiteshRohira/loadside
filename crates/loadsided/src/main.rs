@@ -10,6 +10,7 @@ mod logging;
 mod checklist;
 mod notify;
 mod prompts;
+mod reach;
 mod server;
 
 use std::os::unix::fs::PermissionsExt;
@@ -78,6 +79,7 @@ async fn run(logs: Arc<logging::LogBuffer>) -> anyhow::Result<()> {
     tokio::spawn(engine.clone().scheduler(check_rx));
     tokio::spawn(watch_usbmuxd(engine.clone()));
     tokio::spawn(engine.clone().device_reconciler());
+    tokio::spawn(engine.clone().prepare_direct_route());
 
     let e3 = engine.clone();
     tokio::spawn(async move {
@@ -111,7 +113,7 @@ async fn watch_usbmuxd(engine: Arc<engine::Engine>) {
                 // already-connected devices are picked up even if replay races.
                 let eng = engine.clone();
                 tokio::spawn(async move {
-                    if let Err(fl) = eng.reconcile_devices(false).await {
+                    if let Err(fl) = eng.reconcile_devices(false, reach::Search::Background).await {
                         warn!("Initial usbmuxd device sync failed: {}", fl.message);
                     }
                 });

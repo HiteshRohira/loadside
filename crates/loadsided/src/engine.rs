@@ -26,6 +26,7 @@ use tracing::{debug, error, info, warn};
 use crate::logging::LogBuffer;
 use crate::notify;
 use crate::prompts::Prompter;
+use crate::reach::Search;
 
 const MAX_JOBS_KEPT: usize = 50;
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -52,14 +53,18 @@ pub struct QueuedJob {
 }
 
 #[derive(Default)]
-struct DeviceRegistry {
-    devices: BTreeMap<String, DeviceInfo>,
+pub(crate) struct DeviceRegistry {
+    pub(crate) devices: BTreeMap<String, DeviceInfo>,
     /// usbmuxd device id -> (udid, "usb" | "wifi")
     mux: HashMap<u32, (String, String)>,
     /// Last time we probed lockdown for a UDID (used to auto-retry locked devices).
     last_probe: HashMap<String, Instant>,
     /// Devices reachable only through CoreDevice's Wi-Fi tunnel (not listed by usbmuxd).
     core: HashSet<String>,
+    /// Devices macOS can't discover, reached at this address instead.
+    pub(crate) direct: HashMap<String, std::net::Ipv4Addr>,
+    /// Why known devices aren't connected, from the last search for them.
+    pub(crate) missing: BTreeMap<String, loadside_core::direct::MissingDevice>,
 }
 
 impl DeviceRegistry {
@@ -90,7 +95,9 @@ pub struct Engine {
     /// Apps being removed: no new jobs for them until that's done.
     removing: Mutex<std::collections::HashSet<String>>,
     queue: mpsc::UnboundedSender<QueuedJob>,
-    device_registry: Mutex<DeviceRegistry>,
+    pub(crate) device_registry: Mutex<DeviceRegistry>,
+    /// When (and on which networks) the network was last searched for devices.
+    pub(crate) last_sweep: Mutex<Option<crate::reach::LastSweep>>,
     /// Serializes device reconciliations so concurrent refreshes don't pile up.
     reconcile_lock: tokio::sync::Mutex<()>,
     /// App ID -> timestamp of last "unlock your iPhone to refresh" notification.
@@ -149,6 +156,7 @@ impl Engine {
             job_inputs: Mutex::default(),
             queue,
             device_registry: Mutex::default(),
+            last_sweep: Mutex::default(),
             reconcile_lock: tokio::sync::Mutex::new(()),
             expiry_reminded: Mutex::default(),
             logs,
@@ -226,12 +234,12 @@ impl Engine {
             .is_some_and(|d| d.paired)
     }
 
-    /// Check cache first; if missing, run a fast live usbmuxd reconciliation before saying no.
+    /// Check cache first; if missing, look for it everywhere before saying no.
     pub(crate) async fn ensure_device_connected(self: &Arc<Self>, udid: &str) -> bool {
         if self.device_connected(udid) {
             return true;
         }
-        let _ = self.reconcile_devices(false).await;
+        let _ = self.reconcile_devices(false, Search::For(udid)).await;
         self.device_connected(udid)
     }
 
@@ -251,6 +259,7 @@ impl Engine {
             account: st.account,
             logged_in,
             devices: self.devices(),
+            missing_devices: self.missing_devices(),
             apps: st.apps,
             jobs: self.jobs.lock().unwrap().clone(),
             prompts: self.prompts.open(),
@@ -986,23 +995,21 @@ impl Engine {
     async fn pick_device(self: &Arc<Self>, wanted: Option<&str>) -> Result<String, Failure> {
         if let Some(u) = wanted.filter(|u| !u.is_empty()) {
             if !self.ensure_device_connected(u).await {
-                return Err(f("device_not_found", "The selected device isn't connected.")
-                    .with_hint(crate::checklist::NOT_CONNECTED_HINT));
+                return Err(self.not_reachable(u, "The selected device isn't connected."));
             }
             return Ok(u.to_string());
         }
         let mut devs = self.devices();
         if devs.is_empty() {
-            let _ = self.reconcile_devices(false).await;
+            let _ = self.reconcile_devices(false, Search::User).await;
             devs = self.devices();
         }
         match devs.as_slice() {
             [one] => Ok(one.udid.clone()),
             [] => {
-                let known = self.state.lock().unwrap().known_devices.iter().max_by_key(|k| k.last_seen).map(|k| k.name.clone());
+                let known = self.state.lock().unwrap().known_devices.iter().max_by_key(|k| k.last_seen).map(|k| (k.udid.clone(), k.name.clone()));
                 Err(match known {
-                    Some(name) => f("device_not_found", &format!("{name} isn't reachable right now."))
-                        .with_hint("Unlock it and keep it on the same Wi-Fi as this Mac (an asleep iPhone drops off Wi-Fi), or plug it in. Then try again."),
+                    Some((udid, name)) => self.not_reachable(&udid, &format!("{name} isn't reachable right now.")),
                     None => f("device_not_found", "No device connected.")
                         .with_hint("Connect your iPhone/iPad with a cable, unlock it and tap \"Trust\". With Wi-Fi sync on, it also shows up over the same Wi-Fi network."),
                 })
@@ -1392,8 +1399,8 @@ impl Engine {
                 }
             }
             if !self.ensure_device_connected(&rec.device_udid).await {
-                return Err(f("device_not_found", format!("{} isn't connected.", if rec.device_name.is_empty() { "The device" } else { &rec.device_name }).as_str())
-                    .with_hint(crate::checklist::NOT_CONNECTED_HINT));
+                let name = if rec.device_name.is_empty() { "The device" } else { &rec.device_name };
+                return Err(self.not_reachable(&rec.device_udid, &format!("{name} isn't connected.")));
             }
             let can_fetch_github = !reinstall
                 && !skip_update
@@ -1821,7 +1828,7 @@ impl Engine {
                         false
                     }
                 }
-                None if reg.core.contains(&udid) => match reg.devices.get_mut(&udid) {
+                None if reg.core.contains(&udid) || reg.direct.contains_key(&udid) => match reg.devices.get_mut(&udid) {
                     Some(d) if d.connection != "wifi" => {
                         d.connection = "wifi".into();
                         true
@@ -1845,7 +1852,7 @@ impl Engine {
     }
 
     pub async fn refresh_devices(self: &Arc<Self>) -> Result<Vec<DeviceInfo>, Failure> {
-        self.reconcile_devices(true).await
+        self.reconcile_devices(true, Search::User).await
     }
 
     /// Reconcile cached device state against live `usbmuxd` `ListDevices`.
@@ -1853,18 +1860,24 @@ impl Engine {
     /// When `force_describe` is false, this is a sub-millisecond local socket check when
     /// nothing changed, and only probes newly-seen devices or previously locked/problem
     /// devices (at most once per 25s) concurrently.
-    pub async fn reconcile_devices(self: &Arc<Self>, force_describe: bool) -> Result<Vec<DeviceInfo>, Failure> {
+    ///
+    /// `search` says how hard to look for a known device that neither usbmuxd
+    /// nor CoreDevice lists (see [`crate::reach`]).
+    pub async fn reconcile_devices(self: &Arc<Self>, force_describe: bool, search: Search<'_>) -> Result<Vec<DeviceInfo>, Failure> {
         let _guard = self.reconcile_lock.lock().await;
         // CoreDevice first: `devicectl list` takes seconds, usbmuxd ~1 ms. A
         // usbmuxd snapshot taken before a slow devicectl call would overwrite
         // devices that attached in the meantime (the registry is replaced
         // with this snapshot below), so take it right before using it.
         let core_list = loadside_core::coredevice::list().await;
+        // Same reason: this can take seconds too, but only runs for devices
+        // the other two routes don't list.
+        let direct = self.find_directly(&core_list, force_describe, search).await;
         let mux_res = device::list_all().await;
         let all = match mux_res {
             Ok(a) => a,
-            Err(e) if !core_list.is_empty() => {
-                debug!("usbmuxd listing failed ({e:#}); using CoreDevice only");
+            Err(e) if !core_list.is_empty() || !direct.is_empty() => {
+                debug!("usbmuxd listing failed ({e:#}); using the other routes only");
                 Vec::new()
             }
             Err(e) => return Err(errors::explain(&e)),
@@ -1873,8 +1886,10 @@ impl Engine {
         let mux_udids: HashSet<String> = best.iter().map(|d| d.udid.clone()).collect();
         // Network-paired devices macOS only exposes through CoreDevice.
         let core_only: Vec<DeviceInfo> = core_list.into_iter().filter(|d| !mux_udids.contains(&d.udid)).collect();
+        // `find_directly` already left out what CoreDevice lists.
+        let direct: Vec<_> = direct.into_iter().filter(|(d, _)| !mux_udids.contains(&d.udid)).collect();
 
-        let mut newly_core: Vec<String> = Vec::new();
+        let mut newly_wireless: Vec<String> = Vec::new();
         let (to_probe, mut list_changed) = {
             let mut reg = self.device_registry.lock().unwrap();
             let mut new_mux = HashMap::with_capacity(all.len());
@@ -1884,7 +1899,9 @@ impl Engine {
             reg.mux = new_mux;
 
             reg.core = core_only.iter().map(|d| d.udid.clone()).collect();
-            let present: HashSet<String> = mux_udids.union(&reg.core).cloned().collect();
+            reg.direct = direct.iter().map(|(d, addr)| (d.udid.clone(), *addr)).collect();
+            let present: HashSet<String> = mux_udids.iter().chain(&reg.core).chain(reg.direct.keys()).cloned().collect();
+            reg.missing.retain(|u, _| !present.contains(u));
             let before_len = reg.devices.len();
             reg.devices.retain(|u, d| {
                 let keep = present.contains(u);
@@ -1896,12 +1913,13 @@ impl Engine {
             reg.last_probe.retain(|u, _| present.contains(u));
             let mut changed = reg.devices.len() != before_len;
 
-            for info in &core_only {
+            for info in core_only.iter().chain(direct.iter().map(|(d, _)| d)) {
                 let prev = reg.devices.get(&info.udid);
                 if prev != Some(info) {
                     if !prev.is_some_and(|d| d.paired) {
-                        info!("Device reachable over Wi-Fi via CoreDevice: {} ({})", info.name, info.udid);
-                        newly_core.push(info.udid.clone());
+                        let route = if info.direct { "directly (macOS can't discover it on this network)" } else { "via CoreDevice" };
+                        info!("Device reachable over Wi-Fi {route}: {} ({})", info.name, info.udid);
+                        newly_wireless.push(info.udid.clone());
                     }
                     changed = true;
                     reg.devices.insert(info.udid.clone(), info.clone());
@@ -1929,7 +1947,7 @@ impl Engine {
             (probe_list, changed)
         };
 
-        let mut newly_usable: Vec<String> = newly_core;
+        let mut newly_usable: Vec<String> = newly_wireless;
         if !to_probe.is_empty() {
             let probed = futures::future::join_all(to_probe.iter().map(|d| async move {
                 let info = device::describe(d).await;
@@ -1994,8 +2012,9 @@ impl Engine {
 
             if woke_from_sleep {
                 info!("Mac woke from sleep; reconciling connected devices");
+                *self.last_sweep.lock().unwrap() = None;
             }
-            if let Err(fl) = self.reconcile_devices(false).await {
+            if let Err(fl) = self.reconcile_devices(false, Search::Background).await {
                 warn!("Periodic device sync failed: {}", fl.message);
             }
 
@@ -2005,12 +2024,12 @@ impl Engine {
             if self.has_missing_due_device() && last_nudge.elapsed() >= Duration::from_secs(180) {
                 last_nudge = Instant::now();
                 device::nudge_wifi_discovery().await;
-                let _ = self.reconcile_devices(false).await;
+                let _ = self.reconcile_devices(false, Search::Background).await;
             }
         }
     }
 
-    fn has_missing_due_device(&self) -> bool {
+    pub(crate) fn has_missing_due_device(&self) -> bool {
         let cfg = self.config();
         if !cfg.auto_refresh || self.needs_interactive_login.load(Ordering::SeqCst) {
             return false;
@@ -2205,7 +2224,7 @@ impl Engine {
                 }
             }
             // Reconcile against live usbmuxd before evaluating due refreshes/updates.
-            let _ = self.reconcile_devices(false).await;
+            let _ = self.reconcile_devices(false, Search::Background).await;
             // Queue urgent expiry refreshes & ready immediate updates FIRST so GitHub
             // network I/O can never stall an expiring app's refresh.
             self.check_refreshes();
@@ -2288,7 +2307,7 @@ impl Engine {
                 .any(|a| a.on_device != Some(false) && !self.device_connected(&a.device_udid))
         };
         if missing_any {
-            let _ = self.reconcile_devices(false).await;
+            let _ = self.reconcile_devices(false, Search::User).await;
         }
         // Apps deleted from their device stay deleted: only Reinstall brings one back.
         let ids: Vec<String> = self
