@@ -80,6 +80,25 @@ Loadside uses macOS's own Wi-Fi sync: with **"Show this iPhone when on Wi-Fi"** 
 
 **Newer iOS and macOS versions need Xcode for this.** There (seen with iOS 27 and macOS 27), macOS no longer offers the iPhone through Wi-Fi sync, so Loadside uses Apple's `devicectl`, which comes with Xcode. If your iPhone only shows up over USB, install Xcode and open it once. USB works without it.
 
+### When macOS can't find the iPhone
+
+macOS finds iPhones through Bonjour, which needs the phone's multicast announcements to reach the Mac. Some routers and access points drop them, and then macOS says a phone that's awake and on the same Wi-Fi is unavailable. When neither Wi-Fi sync nor `devicectl` lists a device you've already paired, Loadside looks for it itself:
+
+- It asks the device's last address, then each address on the Mac's own network. It only searches private networks of up to 1022 addresses (/22), never a VPN or a public network. In the background that's at most every 15 minutes, or every 3 while an app is waiting to be refreshed.
+- It only accepts your device: the answer has to carry a tag made from this Mac's pairing, and the connection has to use the certificate and UDID the device paired with.
+- It then installs and refreshes over a direct, encrypted connection. This needs neither Bonjour nor Xcode. `loadside devices` shows it as `[wifi, direct]`.
+
+**macOS asks once whether Loadside may find devices on your local network. Choose Allow.** It asks when the background service first starts after a device has been set up for Wi-Fi. You can change it later in System Settings → Privacy & Security → Local Network, where it's listed as Loadside or `loadsided`. Until it's allowed, macOS refuses the direct connection.
+
+If a device isn't connected, `loadside devices`, `loadside doctor` and `loadside status` say which of these it is:
+
+| Message | What to do |
+| --- | --- |
+| It isn't on this network, or it's asleep | Unlock it and check that it's on the same Wi-Fi. A locked iPhone stops answering after a while. Guest networks often keep devices apart. |
+| It's on this network, but macOS can't discover it and the direct connection failed | Unlock it and try again, then turn its Wi-Fi off and on, then restart the router. |
+| macOS doesn't let Loadside look | Allow Loadside under Local Network (see above). |
+| The network is too big to search, or this Mac isn't on one | Use the same home Wi-Fi, or a cable. |
+
 ## CLI
 
 ```bash

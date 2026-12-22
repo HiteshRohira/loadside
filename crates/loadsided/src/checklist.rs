@@ -89,15 +89,25 @@ impl Engine {
     }
 
     /// Open a connection: usbmuxd first (USB / classic Wi-Fi sync), then Apple's
-    /// CoreDevice Wi-Fi tunnel for network-paired devices usbmuxd doesn't list.
+    /// CoreDevice Wi-Fi tunnel for network-paired devices usbmuxd doesn't list,
+    /// then the device's own address if macOS can't discover it.
     pub(crate) async fn connect(&self, udid: &str) -> Result<Conn, Failure> {
         if let Ok(p) = device::provider_for(udid).await {
             return Ok(Conn::Usbmuxd(p));
         }
-        if loadside_core::coredevice::find(udid).await.is_some() {
+        // Known to be out of CoreDevice's sight: skip its slow listing.
+        let known_direct = self.device_registry.lock().unwrap().direct.contains_key(udid);
+        if !known_direct && loadside_core::coredevice::find(udid).await.is_some() {
             return Ok(Conn::CoreDevice(udid.to_string()));
         }
-        Err(f("device_not_found", &format!("{} isn't reachable.", self.device_name(udid))).with_hint(NOT_CONNECTED_HINT))
+        let err = match self.connect_directly(udid).await {
+            Ok(c) => return Ok(Conn::Direct(c)),
+            Err(e) => e,
+        };
+        if known_direct && loadside_core::coredevice::find(udid).await.is_some() {
+            return Ok(Conn::CoreDevice(udid.to_string()));
+        }
+        Err(err)
     }
 
     fn require_usb(&self, udid: &str) -> Result<DeviceInfo, Failure> {
@@ -147,7 +157,7 @@ impl Engine {
         let cfg = self.config();
         let (apple, anisette) = net_checks(&cfg.anisette_url, force).await;
         if force {
-            let _ = self.reconcile_devices(true).await;
+            let _ = self.reconcile_devices(true, crate::reach::Search::User).await;
         }
         let devices = self.devices();
         let st = self.state.lock().unwrap().clone();
@@ -206,20 +216,27 @@ impl Engine {
         // Most recently seen device this Mac has paired with, if none is visible.
         let known = if devices.is_empty() { st.known_devices.iter().max_by_key(|k| k.last_seen) } else { None };
         let device_check = if let Some(d) = usable.first() {
-            SetupCheck::new("device", E, "iPhone or iPad", CheckStatus::Ok, format!("{} connected ({}{}).", d.name, if d.connection == "wifi" { "Wi-Fi" } else { "USB" }, d.ios_version.as_deref().map(|v| format!(", iOS {v}")).unwrap_or_default()))
+            let route = match (d.connection.as_str(), d.direct) {
+                ("wifi", true) => "Wi-Fi, directly",
+                ("wifi", false) => "Wi-Fi",
+                _ => "USB",
+            };
+            let c = SetupCheck::new("device", E, "iPhone or iPad", CheckStatus::Ok, format!("{} connected ({route}{}).", d.name, d.ios_version.as_deref().map(|v| format!(", iOS {v}")).unwrap_or_default()));
+            if d.direct { c.detail(crate::reach::DIRECT_NOTE) } else { c }
         } else if let Some(d) = devices.first() {
             SetupCheck::new("device", E, "iPhone or iPad", CheckStatus::Action, format!("{} needs attention: {}", d.name, d.problem.clone().unwrap_or_else(|| "not trusted yet".into())))
                 .detail("Unlock the device. If it asks \"Trust This Computer?\", tap Trust and enter your passcode. If it never asks, unplug and plug it back in, or select it in Finder once.")
                 .action(SetupAction::new("refresh_devices", "Check again").primary())
                 .action(SetupAction::new("open_finder", "Open Finder"))
         } else if let Some(k) = known {
-            // Paired before; it's just not visible (an asleep iPhone drops off
-            // Wi-Fi). Nothing to set up, so this isn't blocking.
-            SetupCheck::new("device", E, "iPhone or iPad", CheckStatus::Warning, format!("{} is set up, but not reachable right now.", k.name))
-                .detail(format!(
-                    "iPhones only show up over Wi-Fi while they're awake and on the same network as this Mac. Unlock it, or plug it in, and it reconnects on its own. Last seen {}.",
-                    ago(k.last_seen)
-                ))
+            // Paired before; it's just not reachable. Nothing to set up, so
+            // this isn't blocking.
+            let (summary, what_to_do) = match self.missing_devices().into_iter().find(|m| m.udid == k.udid) {
+                Some(m) => (m.summary, m.hint),
+                None => (format!("{} is set up, but not reachable right now.", k.name), NOT_CONNECTED_HINT.to_string()),
+            };
+            SetupCheck::new("device", E, "iPhone or iPad", CheckStatus::Warning, summary)
+                .detail(format!("{what_to_do} Last seen {}.", ago(k.last_seen)))
                 .action(SetupAction::new("refresh_devices", "Check again").primary())
         } else {
             SetupCheck::new("device", E, "iPhone or iPad", CheckStatus::Action, "Connect your iPhone or iPad with a USB cable.")
@@ -263,7 +280,7 @@ impl Engine {
 
         // Wi-Fi sync (optional)
         let wifi = if let (true, Some(k)) = (usable.is_empty(), known.filter(|k| k.wifi_sync == Some(true))) {
-            SetupCheck::new("wifi_sync", O, "Wi-Fi sync", CheckStatus::Ok, format!("On for {}. It shows up whenever it's awake on this Wi-Fi.", k.name))
+            SetupCheck::new("wifi_sync", O, "Wi-Fi sync", CheckStatus::Ok, format!("On for {} (when last connected).", k.name))
         } else if usable.is_empty() {
             SetupCheck::new("wifi_sync", O, "Wi-Fi sync", CheckStatus::Pending, "Checked once a device is connected.")
         } else if let Some(d) = usable.iter().find(|d| d.connection == "wifi") {

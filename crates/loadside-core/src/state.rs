@@ -267,6 +267,10 @@ pub struct KnownDevice {
     pub developer_mode: Option<bool>,
     pub wifi_sync: Option<bool>,
     pub last_seen: i64,
+    /// Where the direct Wi-Fi route last found it (see [`crate::direct`]).
+    /// Only a place to look first: it's always checked again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_address: Option<std::net::Ipv4Addr>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]

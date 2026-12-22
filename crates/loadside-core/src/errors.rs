@@ -289,6 +289,10 @@ pub fn classify(detail: &str, dev_code: Option<i64>, auth_code: Option<i64>) -> 
         return f("device_unreachable", "Couldn't open the Wi-Fi connection (CoreDevice tunnel) to the device.",
             "Unlock the device and keep it on the same Wi-Fi as this Mac, then retry. `xcrun devicectl list devices` should show it as available.");
     }
+    if has(&t, &["directly over wi-fi"]) {
+        return f("device_unreachable", "The device is on this network, but Loadside couldn't open a connection to it.",
+            "Unlock the device, keep the screen on, and retry. If it keeps failing, turn Wi-Fi off and on on the device, or plug it in.");
+    }
     if has(&t, &["usbmuxd"]) && has(&t, &["connection refused", "no such file", "connect"]) {
         return f("usbmuxd", "Couldn't talk to the macOS device service (usbmuxd).",
             "Reconnect the device. If it persists, run `sudo killall -9 usbmuxd` (macOS restarts it automatically).");
@@ -493,6 +497,10 @@ mod tests {
         assert_eq!(c("installing over Wi-Fi (CoreDevice): devicectl device timed out"), "device_timeout");
         assert_eq!(c("installing over Wi-Fi (CoreDevice): Developer Mode is disabled on the device."), "developer_mode_off");
         assert_eq!(c("installing over Wi-Fi (CoreDevice): Failed to establish a tunnel connection to the device."), "device_unreachable");
+        let direct = "connecting to the device directly over Wi-Fi: ";
+        assert_eq!(c(&format!("{direct}connecting to lockdown: Connection refused (os error 61)")), "device_unreachable");
+        assert_eq!(c(&format!("{direct}connecting to lockdown: timed out connecting to the device")), "device_unreachable");
+        assert_eq!(c(&format!("{direct}starting the device heartbeat: unknown error `PasswordProtected` returned from device")), "device_locked");
         // An HTTP call that got reset is the network, not the device.
         assert_eq!(c("signing failed: error sending request for url (https://developerservices2.apple.com/services/QH65B2/ios/listDevices.action): connection reset by peer"), "network");
         // Plain network timeouts are still network errors.

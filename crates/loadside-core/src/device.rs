@@ -54,6 +54,10 @@ pub struct DeviceInfo {
     /// "Show this iPhone when on Wi-Fi" is on (None = couldn't read it).
     #[serde(default)]
     pub wifi_sync: Option<bool>,
+    /// Reached by its address because macOS can't discover it on this
+    /// network (see [`crate::direct`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct: bool,
 }
 
 impl DeviceInfo {
@@ -428,6 +432,12 @@ impl IdeviceProvider for DynamicUsbmuxdProvider {
     }
 }
 
+/// This Mac's pair record for a device (usbmuxd has it whether or not the
+/// device is connected).
+pub async fn pair_record(udid: &str) -> Result<PairingFile> {
+    DynamicUsbmuxdProvider::new(0, udid).get_pairing_file().await.context("reading pair record")
+}
+
 pub fn provider(dev: &AttachedDevice) -> DynamicUsbmuxdProvider {
     DynamicUsbmuxdProvider::new(dev.device_id, dev.udid.clone())
 }
@@ -458,6 +468,7 @@ pub async fn describe(dev: &AttachedDevice) -> DeviceInfo {
         developer_mode: None,
         problem: None,
         wifi_sync: None,
+        direct: false,
     };
     let p = provider(dev);
     for attempt in 0..2 {
@@ -500,7 +511,7 @@ pub async fn describe(dev: &AttachedDevice) -> DeviceInfo {
     info
 }
 
-type LockdownValues = (Option<String>, Option<String>, Option<String>, Option<bool>, Option<bool>);
+pub(crate) type LockdownValues = (Option<String>, Option<String>, Option<String>, Option<bool>, Option<bool>);
 
 const WIRELESS_DOMAIN: &str = "com.apple.mobile.wireless_lockdown";
 
@@ -508,6 +519,11 @@ async fn read_lockdown(p: &impl IdeviceProvider) -> Result<LockdownValues> {
     let mut lockdown = LockdownClient::connect(p).await.context("connecting to lockdown")?;
     let pairing = p.get_pairing_file().await.context("reading pair record")?;
     lockdown.start_session(&pairing).await.context("starting lockdown session")?;
+    Ok(read_values(&mut lockdown).await)
+}
+
+/// Name, model, iOS version, Developer Mode and Wi-Fi sync, from an open session.
+pub(crate) async fn read_values(lockdown: &mut LockdownClient) -> LockdownValues {
     let s = |v: Result<plist::Value, _>| v.ok().and_then(|v: plist::Value| v.as_string().map(str::to_string));
     let name = s(lockdown.get_value(Some("DeviceName"), None).await);
     let model = s(lockdown.get_value(Some("ProductType"), None).await);
@@ -522,7 +538,7 @@ async fn read_lockdown(p: &impl IdeviceProvider) -> Result<LockdownValues> {
         .await
         .ok()
         .and_then(|v| v.as_boolean());
-    Ok((name, model, version, dev_mode, wifi))
+    (name, model, version, dev_mode, wifi)
 }
 
 pub async fn list() -> Result<Vec<DeviceInfo>> {
@@ -572,11 +588,13 @@ pub async fn nudge_wifi_discovery() {
 }
 
 /// An open connection to a device: legacy usbmuxd (USB, or classic Wi-Fi sync),
-/// or Apple's CoreDevice tunnel for network-paired devices usbmuxd doesn't list.
+/// Apple's CoreDevice tunnel for network-paired devices usbmuxd doesn't list, or
+/// straight to its address when macOS can't discover it at all.
 #[derive(Debug)]
 pub enum Conn {
     Usbmuxd(DynamicUsbmuxdProvider),
     CoreDevice(String),
+    Direct(crate::direct::DirectConn),
 }
 
 impl Conn {
@@ -584,29 +602,24 @@ impl Conn {
         match self {
             Conn::Usbmuxd(_) => "usbmuxd".into(),
             Conn::CoreDevice(_) => "CoreDevice (Wi-Fi)".into(),
+            Conn::Direct(_) => "a direct Wi-Fi connection".into(),
         }
     }
 
     /// Which of `bundle_ids` are currently installed.
     pub async fn installed(&mut self, bundle_ids: Vec<String>) -> Result<HashSet<String>> {
         match self {
-            Conn::Usbmuxd(p) => {
-                let mut ip = InstallationProxyClient::connect(&*p).await.context("connecting to installation_proxy")?;
-                let apps = ip.get_apps(Some("User"), Some(bundle_ids)).await.context("listing installed apps")?;
-                Ok(apps.into_keys().collect())
-            }
+            Conn::Usbmuxd(p) => installed_via(&*p, bundle_ids).await,
             Conn::CoreDevice(udid) => crate::coredevice::installed(udid, &bundle_ids).await,
+            Conn::Direct(c) => c.while_alive(installed_via(c.provider(), bundle_ids)).await,
         }
     }
 
     pub async fn uninstall(&mut self, bundle_id: &str) -> Result<()> {
         match self {
-            Conn::Usbmuxd(p) => {
-                let mut ip = InstallationProxyClient::connect(&*p).await.context("connecting to installation_proxy")?;
-                ip.uninstall(bundle_id.to_string(), None).await.context("uninstalling app")?;
-                Ok(())
-            }
+            Conn::Usbmuxd(p) => uninstall_via(&*p, bundle_id).await,
             Conn::CoreDevice(udid) => crate::coredevice::uninstall(udid, bundle_id).await,
+            Conn::Direct(c) => c.while_alive(uninstall_via(c.provider(), bundle_id)).await,
         }
     }
 
@@ -622,8 +635,28 @@ impl Conn {
                 progress(100);
                 Ok(())
             }
+            Conn::Direct(c) => {
+                c.while_alive(async {
+                    isideload::sideload::install::install_app(c.provider(), app, progress)
+                        .await
+                        .map_err(crate::errors::from_report)
+                })
+                .await
+            }
         }
     }
+}
+
+async fn installed_via(p: &impl IdeviceProvider, bundle_ids: Vec<String>) -> Result<HashSet<String>> {
+    let mut ip = InstallationProxyClient::connect(p).await.context("connecting to installation_proxy")?;
+    let apps = ip.get_apps(Some("User"), Some(bundle_ids)).await.context("listing installed apps")?;
+    Ok(apps.into_keys().collect())
+}
+
+async fn uninstall_via(p: &impl IdeviceProvider, bundle_id: &str) -> Result<()> {
+    let mut ip = InstallationProxyClient::connect(p).await.context("connecting to installation_proxy")?;
+    ip.uninstall(bundle_id.to_string(), None).await.context("uninstalling app")?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -653,7 +686,7 @@ mod tests {
     fn parses_network_attach_even_without_network_address() {
         let mut props = plist::Dictionary::new();
         props.insert("ConnectionType".into(), plist::Value::String("Network".into()));
-        props.insert("SerialNumber".into(), plist::Value::String("00008120-000E59EC3A44201E".into()));
+        props.insert("SerialNumber".into(), plist::Value::String("00008120-000000000000001E".into()));
         props.insert("DeviceID".into(), plist::Value::Integer(10397.into()));
 
         let mut msg = plist::Dictionary::new();
@@ -665,7 +698,7 @@ mod tests {
             parse_watch_event(&msg),
             Some(WatchEvent::Attached(AttachedDevice {
                 device_id: 10397,
-                udid: "00008120-000E59EC3A44201E".into(),
+                udid: "00008120-000000000000001E".into(),
                 connection: "wifi".into(),
             }))
         );

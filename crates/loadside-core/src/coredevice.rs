@@ -170,6 +170,7 @@ fn parse_device(d: &Value) -> Option<DeviceInfo> {
         developer_mode,
         problem: None,
         wifi_sync: Some(true),
+        direct: false,
     })
 }
 
@@ -181,9 +182,11 @@ fn parse_list(v: &Value) -> Vec<DeviceInfo> {
 }
 
 /// Paired physical devices CoreDevice can currently reach over Wi-Fi.
-/// Returns an empty list if devicectl isn't available.
+/// Returns an empty list if devicectl isn't available, or if
+/// `LOADSIDE_NO_COREDEVICE` is set (to test the direct route, which is only
+/// used when this finds nothing).
 pub async fn list() -> Vec<DeviceInfo> {
-    if !Path::new(XCRUN).exists() {
+    if !Path::new(XCRUN).exists() || std::env::var_os("LOADSIDE_NO_COREDEVICE").is_some() {
         return Vec::new();
     }
     match devicectl(&["list", "devices"], LIST_TIMEOUT).await {
@@ -243,7 +246,7 @@ mod tests {
                 {
                     "connectionProperties": {"pairingState": "paired", "transportType": "localNetwork", "tunnelState": "disconnected"},
                     "deviceProperties": {"name": "Hitesh’s iPhone", "osVersionNumber": "27.2.1", "developerModeStatus": "enabled"},
-                    "hardwareProperties": {"reality": "physical", "productType": "iPhone15,5", "udid": "00008120-000E59EC3A44201E"}
+                    "hardwareProperties": {"reality": "physical", "productType": "iPhone15,5", "udid": "00008120-000000000000001E"}
                 },
                 {
                     "connectionProperties": {"pairingState": "paired", "transportType": "sameMachine", "tunnelState": "connected"},
@@ -264,7 +267,7 @@ mod tests {
         let list = parse_list(&v);
         assert_eq!(list.len(), 1);
         let d = &list[0];
-        assert_eq!(d.udid, "00008120-000E59EC3A44201E");
+        assert_eq!(d.udid, "00008120-000000000000001E");
         assert_eq!(d.name, "Hitesh’s iPhone");
         assert_eq!(d.connection, "wifi");
         assert!(d.paired);

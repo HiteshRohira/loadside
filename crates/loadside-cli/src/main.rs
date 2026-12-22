@@ -451,6 +451,11 @@ fn cli_for_action(a: &Value) -> Option<String> {
     })
 }
 
+/// How a device is connected, e.g. "usb", "wifi" or "wifi, direct".
+fn route(connection: &str, direct: bool) -> String {
+    if direct { format!("{connection}, direct") } else { connection.to_string() }
+}
+
 /// The device to act on: the given UDID, or the only (USB) device.
 async fn pick_device(c: &Client, wanted: Option<String>, usb_only: bool) -> Result<String> {
     if let Some(u) = wanted {
@@ -502,7 +507,11 @@ async fn run(cli: Cli) -> Result<()> {
                 ),
                 None => println!("Account:  not signed in (run `loadside login`)"),
             }
-            println!("Devices:  {}", if snap.devices.is_empty() { "none connected".to_string() } else { snap.devices.iter().map(|d| format!("{} [{}]", d.name, d.connection)).collect::<Vec<_>>().join(", ") });
+            println!("Devices:  {}", if snap.devices.is_empty() { "none connected".to_string() } else { snap.devices.iter().map(|d| format!("{} [{}]", d.name, route(&d.connection, d.direct))).collect::<Vec<_>>().join(", ") });
+            for m in &snap.missing_devices {
+                println!("          {} (checked {})", m.summary, rel(m.checked_at));
+                println!("          → {}", m.hint);
+            }
             println!("Apps:     {}", snap.apps.len());
             if let Some(b) = &snap.app_id_budget {
                 if let (Some(a), Some(m)) = (b.available, b.max) {
@@ -619,7 +628,16 @@ async fn run(cli: Cli) -> Result<()> {
             }
             let devs = v.as_array().cloned().unwrap_or_default();
             if devs.is_empty() {
-                println!("No devices. Connect your iPhone/iPad with a cable, unlock it and tap Trust.");
+                // The listing just looked for every known device: say what it found.
+                let snap: Snapshot = serde_json::from_value(call(&c, "status", json!({})).await?)?;
+                if snap.missing_devices.is_empty() {
+                    println!("No devices. Connect your iPhone/iPad with a cable, unlock it and tap Trust.");
+                } else {
+                    println!("No devices connected.");
+                }
+                for m in &snap.missing_devices {
+                    println!("  {}\n    → {}", m.summary, m.hint);
+                }
             }
             for d in devs {
                 let dm = match d["developer_mode"].as_bool() {
@@ -627,7 +645,8 @@ async fn run(cli: Cli) -> Result<()> {
                     Some(false) => "Developer Mode OFF (Settings → Privacy & Security)",
                     None => "",
                 };
-                let conn = d["connection"].as_str().unwrap_or("").to_string();
+                let direct = d["direct"].as_bool() == Some(true);
+                let conn = route(d["connection"].as_str().unwrap_or(""), direct);
                 println!(
                     "{}  {}  {} iOS {}  [{}]  {}{}",
                     d["udid"].as_str().unwrap_or(""),
@@ -642,6 +661,9 @@ async fn run(cli: Cli) -> Result<()> {
                         None => "",
                     }
                 );
+                if direct {
+                    println!("    macOS can't discover it on this network, so Loadside connects to it directly.");
+                }
                 if let Some(p) = d["problem"].as_str() {
                     println!("    ⚠ {p}");
                 }
@@ -1702,6 +1724,9 @@ fn fmt_date(ts: i64) -> String {
 fn rel(ts: i64) -> String {
     let d = ts - loadside_core::now();
     let (past, a) = (d < 0, d.unsigned_abs());
+    if (-59..=0).contains(&d) {
+        return "just now".into();
+    }
     let s = if a < 3600 { format!("{}m", a / 60) } else if a < 86400 * 2 { format!("{}h", a / 3600) } else { format!("{}d {}h", a / 86400, (a % 86400) / 3600) };
     if past { format!("{s} ago") } else { format!("in {s}") }
 }
@@ -1774,6 +1799,9 @@ pub fn launch_agent_plist(bin: &Path) -> Result<Vec<u8>> {
     d.insert("ProcessType".into(), P::String("Background".into()));
     d.insert("StandardOutPath".into(), P::String(log.clone()));
     d.insert("StandardErrorPath".into(), P::String(log));
+    // The app answers for the daemon: macOS asks for Local Network access in
+    // Loadside's name (an agent without this is just refused).
+    d.insert("AssociatedBundleIdentifiers".into(), P::Array(vec![P::String("dev.loadside.app".into())]));
     // A real plist writer escapes paths containing &, < and friends.
     let mut out = Vec::new();
     plist::to_writer_xml(&mut out, &P::Dictionary(d))?;
