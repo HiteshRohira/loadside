@@ -29,6 +29,13 @@ use crate::util::storage::{SideloadingStorage, new_storage};
 pub const DEFAULT_ANISETTE_V3_URL: &str = "https://ani.iloader.app";
 pub const ANISETTE_STATE_KEY: &str = "anisette_state";
 
+/// Loadside patch: the serial number a new machine identity is set up with.
+/// Since 2026-12-22 Apple refuses the sign-ins of nearly every identity set up
+/// without one (-29004). This is the placeholder iloader and Sidelight send;
+/// it can't be a real Mac's (the fourth character would be a letter). Only the
+/// set-up sends it, so identities that already work are unaffected.
+const SET_UP_SERIAL: &str = "C02000000000";
+
 pub struct RemoteV3AnisetteProvider {
     pub state: Option<AnisetteState>,
     url: String,
@@ -288,6 +295,8 @@ impl RemoteV3AnisetteProvider {
             "X-Mme-Device-Id",
             HeaderValue::from_str(&state.get_device_id())?,
         );
+        // Loadside patch: see SET_UP_SERIAL.
+        headers.insert("X-Apple-I-SRL-NO", HeaderValue::from_static(SET_UP_SERIAL));
 
         Ok(headers)
     }
@@ -473,4 +482,18 @@ enum AnisetteHeaders {
         #[serde(rename = "X-Apple-I-MD-RINFO")]
         routing_info: String,
     },
+}
+
+// Loadside patch.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn new_identities_are_set_up_with_a_serial_number() {
+        let state = AnisetteState::new();
+        let h = RemoteV3AnisetteProvider::provisioning_headers(&state).await.unwrap();
+        assert_eq!(h["X-Apple-I-SRL-NO"], SET_UP_SERIAL);
+        assert_eq!(h["X-Mme-Device-Id"], state.get_device_id());
+    }
 }

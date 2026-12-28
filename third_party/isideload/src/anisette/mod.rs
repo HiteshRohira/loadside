@@ -1,6 +1,6 @@
 pub mod remote_v3;
 
-use crate::auth::grandslam::GrandSlam;
+use crate::auth::grandslam::{CLIENT_APP_NAME, GrandSlam};
 use plist::Dictionary;
 use plist_macro::plist;
 use reqwest::header::HeaderMap;
@@ -79,7 +79,8 @@ impl AnisetteData {
             "loc": "en_US",
             "pbe": "false",
             "prkgen": "true",
-            "svct": "iCloud"
+            "svct": "iCloud",
+            "capp": CLIENT_APP_NAME // Loadside patch: see CLIENT_APP_NAME
         });
 
         for (key, value) in headers {
@@ -198,5 +199,27 @@ impl AnisetteDataGenerator {
         let arc_data = Arc::new(data);
         self.data = Some(arc_data.clone());
         Ok(arc_data)
+    }
+}
+
+// Loadside patch.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_provided_data_names_the_app() {
+        let data = AnisetteData {
+            machine_id: "m".into(),
+            one_time_password: "otp".into(),
+            routing_info: "r".into(),
+            _device_description: String::new(),
+            device_unique_identifier: "id".into(),
+            _local_user_id: String::new(),
+            generated_at: SystemTime::now(),
+        };
+        let cpd = data.get_client_provided_data();
+        assert_eq!(cpd.get("capp").and_then(|v| v.as_string()), Some(CLIENT_APP_NAME));
+        assert_eq!(cpd.get("X-Mme-Device-Id").and_then(|v| v.as_string()), Some("id"));
     }
 }

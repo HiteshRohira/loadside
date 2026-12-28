@@ -17,6 +17,12 @@ use tracing::warn;
 use crate::sideload::cert_identity::APPLE_ROOT;
 use crate::{SideloadError, anisette::AnisetteClientInfo, util::plist::PlistDataExtract};
 
+/// Loadside patch: the app named in every GrandSlam request. Since 2026-12-25
+/// Apple answers sign-ins that don't name one with -20970 ("Your account
+/// information was entered incorrectly") before it looks at the password.
+pub const CLIENT_APP_NAME: &str = "Loadside";
+pub const CLIENT_BUNDLE_ID: &str = "dev.loadside.app";
+
 const URL_BAG: &str = "https://gsa.apple.com/grandslam/GsService2/lookup";
 
 pub struct GrandSlam {
@@ -217,6 +223,15 @@ impl GrandSlam {
             "User-Agent",
             HeaderValue::from_str(&client_info.user_agent)?,
         );
+        // Loadside patch: see CLIENT_APP_NAME.
+        headers.insert(
+            "X-Apple-Client-App-Name",
+            HeaderValue::from_static(CLIENT_APP_NAME),
+        );
+        headers.insert(
+            "X-Apple-I-Client-Bundle-Id",
+            HeaderValue::from_static(CLIENT_BUNDLE_ID),
+        );
         headers.insert(
             "X-Xcode-Version",
             HeaderValue::from_static("27.0 (27A5218g)"),
@@ -289,5 +304,21 @@ impl GrandSlamErrorChecker for Dictionary {
         }
 
         Ok(self)
+    }
+}
+
+// Loadside patch.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_request_names_the_app() {
+        let info = AnisetteClientInfo { client_info: "info".into(), user_agent: "agent".into() };
+        for sms in [false, true] {
+            let h = GrandSlam::base_headers(&info, sms).unwrap();
+            assert_eq!(h["X-Apple-Client-App-Name"], CLIENT_APP_NAME);
+            assert_eq!(h["X-Apple-I-Client-Bundle-Id"], CLIENT_BUNDLE_ID);
+        }
     }
 }

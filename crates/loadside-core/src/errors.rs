@@ -140,7 +140,16 @@ pub fn classify(detail: &str, dev_code: Option<i64>, auth_code: Option<i64>) -> 
         return f("account_locked", "This Apple ID is locked for security reasons.",
             "Unlock it at iforgot.apple.com, then sign in again.");
     }
-    if matches!(auth_code, Some(-36607)) || has(&t, &["-36607"]) {
+    // Apple gives this both for an address without an account and, before it
+    // looks at the address or password, for requests that lack something it
+    // newly requires (2026-12-25: the app's name). So don't blame the password.
+    if matches!(auth_code, Some(-20970)) || has(&t, &["auth error -20970"]) {
+        return f("sign_in_refused", "Apple refused the sign-in before checking the password (error -20970).",
+            "Check that the Apple ID email is right. If it is, the password isn't the problem: Apple has probably changed what it requires from sign-in clients, and Loadside needs an update. Don't keep retrying; repeated attempts can lock the Apple ID.");
+    }
+    // -36607, -29004 ("possible environment mismatch") and -22410 are about
+    // the anisette machine identity, not the account.
+    if matches!(auth_code, Some(-36607 | -29004 | -22410)) || has(&t, &["-36607", "auth error -29004", "auth error -22410"]) {
         return f("anisette_rejected", "Apple refused the sign-in from this machine identity.",
             "Wait a minute and retry. If it keeps happening: Settings → Reset machine identity, or switch to another anisette server.");
     }
@@ -371,7 +380,7 @@ pub fn code_meta(code: &str) -> CodeMeta {
         }
         // Apple's services and limits
         "anisette_unavailable" | "apple_unavailable" | "rate_limited" => ("apple", Some(true)),
-        "anisette_rejected" | "max_certs" | "app_id_limit" | "signing_key_requested" | "bundle_id_unavailable" | "app_group_failed" | "app_group_missing" => {
+        "sign_in_refused" | "anisette_rejected" | "max_certs" | "app_id_limit" | "signing_key_requested" | "bundle_id_unavailable" | "app_group_failed" | "app_group_missing" => {
             ("apple", Some(false))
         }
         // The IPA / options
@@ -411,6 +420,7 @@ pub fn cli_steps(code: &str) -> &'static [&'static str] {
         | "prompt_timeout" | "prompt_cancelled" => &["loadside login --email <APPLE_ID> --password-stdin < password-file", "loadside answer-2fa <CODE>"],
         "anisette_rejected" | "two_factor_blocked" => &["loadside reset-anisette", "loadside config anisette_url <URL>"],
         "anisette_unavailable" => &["loadside config anisette_url <URL>"],
+        "sign_in_refused" => &["loadside status", "loadside logs"],
         "team_mismatch" => &["loadside team", "loadside team <TEAM_ID>"],
         "no_team" | "agreement_required" => &["open https://developer.apple.com/account"],
         "device_not_found" | "device_disconnected" | "device_locked" | "device_timeout" | "device_unreachable" | "install_failed" => {
@@ -451,6 +461,12 @@ mod tests {
             "device_locked"
         );
         assert_eq!(classify("Auth error -22406: Your Apple ID or password was incorrect", None, Some(-22406)).code, "bad_credentials");
+        // -20970 (2026-12-25) isn't a wrong password, whatever Apple's text says.
+        let f = classify("Failed to log in to Apple ID: GrandSlam error during initial login request: Auth error -20970: Your account information was entered incorrectly.", None, Some(-20970));
+        assert_eq!(f.code, "sign_in_refused");
+        assert_eq!(f.retryable, Some(false));
+        assert_eq!(classify("Auth error -29004: This action could not be completed due to possible environment mismatch.", None, Some(-29004)).code, "anisette_rejected");
+        assert_eq!(classify("Auth error -22410: This action could not be completed. Try again.", None, Some(-22410)).code, "anisette_rejected");
         assert_eq!(classify("weird", None, None).code, "unknown");
         // The two sign-in failures seen in the wild.
         assert_eq!(classify("Failed to complete SMS 2FA: SMS 2FA request failed with http status 403:", None, None).code, "two_factor_blocked");
@@ -537,7 +553,7 @@ mod tests {
     #[test]
     fn every_classified_code_has_a_category() {
         let samples = [
-            "-22406", "-20209", "-36607", "incorrect verification code", "no 2fa code provided", "too many requests",
+            "-22406", "-20209", "-36607", "auth error -20970", "auth error -29004", "incorrect verification code", "no 2fa code provided", "too many requests",
             "maximum number of certificates", "not enough available app ids", "session has expired", "no developer teams available",
             "agree to the latest", "running xcrun devicectl", "device is locked", "pairingdialogresponsepending", "userdeniedpairing",
             "pairrecord", "mismatchedapplicationidentifierentitlement", "0xe8008016", "developer mode is disabled", "0xe8008021",
