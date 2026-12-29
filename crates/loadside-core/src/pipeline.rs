@@ -568,15 +568,15 @@ mod tests {
         })
     }
 
-    fn outpost() -> ipa::IpaInfo {
+    fn sample_app() -> ipa::IpaInfo {
         ipa::IpaInfo {
-            name: "Outpost".into(),
-            bundle_id: "com.x.outpost".into(),
+            name: "SampleApp".into(),
+            bundle_id: "com.example.app".into(),
             version: None,
             build: None,
             minimum_os: None,
-            executable: "Outpost".into(),
-            sub_bundles: vec![ipa::SubBundle { name: "Share".into(), bundle_id: "com.x.outpost.share".into(), kind: "extension".into() }],
+            executable: "SampleApp".into(),
+            sub_bundles: vec![ipa::SubBundle { name: "Share".into(), bundle_id: "com.example.app.share".into(), kind: "extension".into() }],
             restricts_devices: false,
             encrypted: Some(false),
             size_bytes: 0,
@@ -597,10 +597,10 @@ mod tests {
 
     #[test]
     fn preflight_counts_new_app_ids_and_points_at_exact_mode() {
-        let l = list(&["com.x.outpost", "com.x.outpost.share"], 0);
+        let l = list(&["com.example.app", "com.example.app.share"], 0);
         // Suffixed: both would be new, and none are free.
-        let p = plan_app_ids(&outpost(), &InstallOptions::default(), "TEAM", &l, 100);
-        assert_eq!(p.new, vec!["com.x.outpost.TEAM", "com.x.outpost.TEAM.share"]);
+        let p = plan_app_ids(&sample_app(), &InstallOptions::default(), "TEAM", &l, 100);
+        assert_eq!(p.new, vec!["com.example.app.TEAM", "com.example.app.TEAM.share"]);
         assert!(!p.fits());
         assert_eq!(p.exact_would_reuse.len(), 2);
         assert_eq!(p.exact_would_need, Some(0));
@@ -611,12 +611,12 @@ mod tests {
 
         // Exact: reuses both, costs nothing.
         let exact = InstallOptions { exact_bundle_id: true, ..Default::default() };
-        let p = plan_app_ids(&outpost(), &exact, "TEAM", &l, 100);
+        let p = plan_app_ids(&sample_app(), &exact, "TEAM", &l, 100);
         assert!(p.new.is_empty() && p.fits());
-        assert_eq!(p.reused, vec!["com.x.outpost", "com.x.outpost.share"]);
+        assert_eq!(p.reused, vec!["com.example.app", "com.example.app.share"]);
 
         // A refresh whose App IDs expired: no exact-mode advice (it'd be a second copy).
-        let p = plan_app_ids(&outpost(), &InstallOptions::default(), "TEAM", &list(&["com.x.outpost"], 1), 100);
+        let p = plan_app_ids(&sample_app(), &InstallOptions::default(), "TEAM", &list(&["com.example.app"], 1), 100);
         assert_eq!(p.new.len(), 2);
         let f = p.failure(true, true);
         assert!(!f.hint.as_deref().unwrap().contains("--exact-bundle-id"));
@@ -640,14 +640,14 @@ mod tests {
     #[test]
     fn a_tracked_app_keeps_the_bundle_id_it_was_signed_with() {
         let rec = |exact: bool, udid: &str, team: &str, at: i64| AppRecord {
-            original_bundle_id: "com.x.outpost".into(),
+            original_bundle_id: "com.example.app".into(),
             options: InstallOptions { exact_bundle_id: exact, ..Default::default() },
             device_udid: udid.into(),
             team_id: team.into(),
             installed_at: at,
             ..Default::default()
         };
-        let pick = |apps: &[AppRecord], udid| tracked_exact(apps, "com.x.outpost", "TEAM", udid);
+        let pick = |apps: &[AppRecord], udid| tracked_exact(apps, "com.example.app", "TEAM", udid);
         assert_eq!(pick(&[], Some("A")), None);
         assert_eq!(pick(&[rec(false, "A", "TEAM", 1)], Some("A")), Some(false));
         assert_eq!(pick(&[rec(true, "A", "TEAM", 1)], Some("A")), Some(true));
@@ -666,14 +666,14 @@ mod tests {
 
     #[test]
     fn own_bundle_ids_are_kept_only_when_all_are_registered() {
-        let keeps = |ids: &[&str]| plan_app_ids(&outpost(), &InstallOptions::default(), "TEAM", &list(ids, 5), 100).prefers_exact();
-        assert!(keeps(&["com.x.outpost", "com.x.outpost.share"]));
-        assert!(!keeps(&["com.x.outpost"]));
+        let keeps = |ids: &[&str]| plan_app_ids(&sample_app(), &InstallOptions::default(), "TEAM", &list(ids, 5), 100).prefers_exact();
+        assert!(keeps(&["com.example.app", "com.example.app.share"]));
+        assert!(!keeps(&["com.example.app"]));
         assert!(!keeps(&[]));
         // Paid accounts have no App ID budget to save.
-        let mut l = list(&["com.x.outpost", "com.x.outpost.share"], 5);
+        let mut l = list(&["com.example.app", "com.example.app.share"], 5);
         l.available_quantity = None;
-        assert!(!plan_app_ids(&outpost(), &InstallOptions::default(), "TEAM", &l, 100).prefers_exact());
+        assert!(!plan_app_ids(&sample_app(), &InstallOptions::default(), "TEAM", &l, 100).prefers_exact());
     }
 
     #[tokio::test(start_paused = true)]

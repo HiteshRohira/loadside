@@ -8,7 +8,7 @@ VERSION="$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)"/\1/')"
 APP="$ROOT/dist/Loadside.app"
 
 echo "==> Building Rust daemon + CLI (release)"
-cargo build --release -p loadsided -p loadside-cli
+cargo build --locked --release -p loadsided -p loadside-cli
 
 source "$ROOT/scripts/swift-flags.sh"
 
@@ -26,7 +26,7 @@ cp target/release/loadsided "$APP/Contents/MacOS/loadsided"
 # Named loadside-cli: on case-insensitive APFS "loadside" would clobber "Loadside".
 cp target/release/loadside "$APP/Contents/MacOS/loadside-cli"
 
-# The app icon is pre-rendered from docs/icons/src (scripts/render-icon.sh).
+# The app icon is pre-rendered from docs/icons/final (scripts/render-icon.sh).
 cp "$ROOT/assets/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 cp "$ROOT/assets/Assets.car" "$APP/Contents/Resources/Assets.car"
 

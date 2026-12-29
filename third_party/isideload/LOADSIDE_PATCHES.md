@@ -1,6 +1,6 @@
 # isideload 0.5.2, patched for Loadside
 
-Vendored from crates.io (MIT, see upstream) and used through `[patch.crates-io]`
+Vendored from crates.io (`isideload` 0.5.2, upstream commit `326e56229d0727cb6e7b34c8cf03e37e2cd3e17d`, MIT, see [LICENSE](LICENSE)) and used through `[patch.crates-io]`
 in the workspace Cargo.toml. Changes, all marked "Loadside patch":
 
 - `src/anisette/remote_v3/mod.rs`: the provisioning loop spun forever once the

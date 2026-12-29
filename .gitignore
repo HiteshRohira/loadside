@@ -2,9 +2,15 @@
 /dist
 /app/.build
 .DS_Store
-# Raw captures and portfolio posters contain account details / local paths.
+*.ipa
+
+# Local-only maintainer files, raw captures, secrets and agent configs (never commit)
+AGENTS.local.md
+docs/local/
 /docs/media/
 /docs/posters/
-*.ipa
-# Icon explorations (local only; the chosen icon lives in docs/icons/final)
 /docs/icons/round2/
+.agents/
+.claude/
+.env
+.env.*

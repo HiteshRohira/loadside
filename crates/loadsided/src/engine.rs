@@ -506,7 +506,10 @@ impl Engine {
                 self.emit_account(false);
                 let fl = errors::explain(&e);
                 let stop = flag.load(Ordering::SeqCst)
-                    || matches!(fl.code.as_str(), "bad_credentials" | "account_locked" | "two_factor_blocked" | "login_cancelled");
+                    || matches!(
+                        fl.code.as_str(),
+                        "bad_credentials" | "account_locked" | "two_factor_blocked" | "login_cancelled" | "sign_in_refused" | "anisette_rejected"
+                    );
                 if stop {
                     self.needs_interactive_login.store(true, Ordering::SeqCst);
                     self.notify("Sign in to Loadside again", "Apple needs you to sign in again before apps can be refreshed. Open Loadside.");
@@ -1759,6 +1762,8 @@ impl Engine {
                 // Already known & healthy over Wi-Fi and USB was plugged in: upgrade connection immediately.
                 Some(d) if d.paired && d.connection == "wifi" && dev.connection == "usb" => {
                     d.connection = "usb".into();
+                    d.direct = false;
+                    reg.direct.remove(&dev.udid);
                     (true, true)
                 }
                 _ => (false, false),
@@ -1933,6 +1938,10 @@ impl Engine {
                 if let Some(existing) = reg.devices.get_mut(&d.udid) {
                     if existing.connection != effective {
                         existing.connection = effective;
+                        changed = true;
+                    }
+                    if existing.direct {
+                        existing.direct = false;
                         changed = true;
                     }
                     let needs_retry = (!existing.paired || existing.problem.is_some())

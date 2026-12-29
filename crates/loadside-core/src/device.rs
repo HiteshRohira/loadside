@@ -686,7 +686,7 @@ mod tests {
     fn parses_network_attach_even_without_network_address() {
         let mut props = plist::Dictionary::new();
         props.insert("ConnectionType".into(), plist::Value::String("Network".into()));
-        props.insert("SerialNumber".into(), plist::Value::String("00008120-000000000000001E".into()));
+        props.insert("SerialNumber".into(), plist::Value::String("00008120-0000000000000001".into()));
         props.insert("DeviceID".into(), plist::Value::Integer(10397.into()));
 
         let mut msg = plist::Dictionary::new();
@@ -698,7 +698,7 @@ mod tests {
             parse_watch_event(&msg),
             Some(WatchEvent::Attached(AttachedDevice {
                 device_id: 10397,
-                udid: "00008120-000000000000001E".into(),
+                udid: "00008120-0000000000000001".into(),
                 connection: "wifi".into(),
             }))
         );

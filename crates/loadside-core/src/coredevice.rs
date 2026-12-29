@@ -245,8 +245,8 @@ mod tests {
             "result": {"devices": [
                 {
                     "connectionProperties": {"pairingState": "paired", "transportType": "localNetwork", "tunnelState": "disconnected"},
-                    "deviceProperties": {"name": "Hitesh’s iPhone", "osVersionNumber": "27.2.1", "developerModeStatus": "enabled"},
-                    "hardwareProperties": {"reality": "physical", "productType": "iPhone15,5", "udid": "00008120-000000000000001E"}
+                    "deviceProperties": {"name": "Test iPhone", "osVersionNumber": "18.0", "developerModeStatus": "enabled"},
+                    "hardwareProperties": {"reality": "physical", "productType": "iPhone15,2", "udid": "00008120-0000000000000001"}
                 },
                 {
                     "connectionProperties": {"pairingState": "paired", "transportType": "sameMachine", "tunnelState": "connected"},
@@ -267,12 +267,12 @@ mod tests {
         let list = parse_list(&v);
         assert_eq!(list.len(), 1);
         let d = &list[0];
-        assert_eq!(d.udid, "00008120-000000000000001E");
-        assert_eq!(d.name, "Hitesh’s iPhone");
+        assert_eq!(d.udid, "00008120-0000000000000001");
+        assert_eq!(d.name, "Test iPhone");
         assert_eq!(d.connection, "wifi");
         assert!(d.paired);
         assert_eq!(d.developer_mode, Some(true));
-        assert_eq!(d.ios_version.as_deref(), Some("27.2.1"));
+        assert_eq!(d.ios_version.as_deref(), Some("18.0"));
     }
 
     #[test]

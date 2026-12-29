@@ -239,11 +239,17 @@ impl Engine {
 
     /// Open a direct connection to a device the other routes don't have.
     pub(crate) async fn connect_directly(&self, udid: &str) -> Result<DirectConn, Failure> {
-        let (addr, last) = {
-            let known = self.state.lock().unwrap().known_devices.iter().find(|k| k.udid == udid).and_then(|k| k.last_address);
-            (self.device_registry.lock().unwrap().direct.get(udid).copied(), known)
+        let (addr, last, wifi_disabled) = {
+            let st = self.state.lock().unwrap();
+            let known = st.known_devices.iter().find(|k| k.udid == udid);
+            let wifi_disabled = known.is_some_and(|k| k.wifi_sync == Some(false));
+            let last = known.and_then(|k| k.last_address);
+            (self.device_registry.lock().unwrap().direct.get(udid).copied(), last, wifi_disabled)
         };
         let gone = || self.not_reachable(udid, "The device isn't reachable right now.");
+        if wifi_disabled {
+            return Err(gone());
+        }
         let pairing = device::pair_record(udid).await.map_err(|_| gone())?;
         let target = [Target { udid: udid.into(), last_address: addr.or(last), pairing: pairing.clone() }];
         let subnets = direct::local_subnets();

@@ -300,9 +300,10 @@ final class Store {
             // Already registered with launchd (e.g. still starting up at
             // login)? Then wait for it instead of reinstalling, which would
             // restart it.
-            if !force, Self.daemonLoaded(), Self.agentProgram() == daemon.path {
-                // Registered for this copy of Loadside, maybe stopped: start it
-                // rather than reinstall (which would restart a running one).
+            if !force, Self.daemonLoaded(), Self.agentMatches(daemon: daemon.path) {
+                // Registered for this copy of Loadside with a current plist,
+                // maybe stopped: start it rather than reinstall (which would
+                // restart a running one).
                 Self.kickstartDaemon()
                 await MainActor.run { self.bootstrapping = false; self.triedInstallingAgent = false }
                 return
@@ -332,11 +333,17 @@ final class Store {
         }
     }
 
-    /// The daemon binary the LaunchAgent runs, if it's installed.
-    nonisolated static func agentProgram() -> String? {
+    /// Whether the installed LaunchAgent already points at `daemon` and carries
+    /// the current bundle association (needed for macOS Local Network access).
+    nonisolated static func agentMatches(daemon: String) -> Bool {
         let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/dev.loadside.daemon.plist")
-        guard let d = NSDictionary(contentsOf: url), let args = d["ProgramArguments"] as? [String] else { return nil }
-        return args.first
+        guard let d = NSDictionary(contentsOf: url),
+              let args = d["ProgramArguments"] as? [String],
+              args.first == daemon,
+              let bundles = d["AssociatedBundleIdentifiers"] as? [String],
+              bundles.contains("dev.loadside.app")
+        else { return false }
+        return true
     }
 
     nonisolated static func kickstartDaemon() {

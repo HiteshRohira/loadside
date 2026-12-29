@@ -450,7 +450,7 @@ mod tests {
         assert_eq!(classify("Developer error 7460: x", Some(7460), None).code, "max_certs");
         assert_eq!(classify("Not enough available app IDs. 3 are required", None, None).code, "app_id_limit");
         assert_eq!(
-            classify("Failed to add developer app ID: Developer error 9401: An App ID with Identifier 'com.nuvio.media' is not available. Please enter a different string.", Some(9401), None).code,
+            classify("Failed to add developer app ID: Developer error 9401: An App ID with Identifier 'com.example.app' is not available. Please enter a different string.", Some(9401), None).code,
             "bundle_id_unavailable"
         );
         assert_eq!(classify("signing failed: Failed to find or create app group group.com.x: Failed to add developer app group", None, None).code, "app_group_failed");
@@ -472,7 +472,7 @@ mod tests {
         assert_eq!(classify("Failed to complete SMS 2FA: SMS 2FA request failed with http status 403:", None, None).code, "two_factor_blocked");
         assert_eq!(classify("Failed to provision: Failed to send end provisioning request: HTTP status client error (401 Unauthorized) for url (https://gsa.apple.com/grandslam/MidService/finishMachineProvisioning)", None, None).code, "anisette_rejected");
         // Loose numbers no longer misfire (a UDID containing 401, a path with 7460).
-        assert_eq!(classify("device 00008120-000E5401EC3A44201E failed", None, None).code, "unknown");
+        assert_eq!(classify("device 00008120-0000040100007460 failed", None, None).code, "unknown");
         // Multi-byte characters at the cut point don't panic.
         let long = "é".repeat(400);
         assert!(classify(&long, None, None).message.chars().count() <= 221);
@@ -481,7 +481,7 @@ mod tests {
     }
 
     #[test]
-    fn classifies_the_failures_from_the_chess_tutor_session() {
+    fn classifies_wifi_disconnect_and_coredevice_errors() {
         // Attempt 1: the Wi-Fi/usbmux link dropped as the install started.
         for t in [
             "installation failed: device socket io failed",
@@ -507,7 +507,7 @@ mod tests {
     #[test]
     fn classifies_other_install_failures() {
         let c = |t: &str| classify(t, None, None).code;
-        assert_eq!(c("installation failed: Upgrade's application-identifier entitlement string (FYLZK34LU2.com.x) does not match installed application's application-identifier string (ABCDE12345.com.x); rejecting upgrade."), "bundle_conflict");
+        assert_eq!(c("installation failed: Upgrade's application-identifier entitlement string (TEAM123456.com.x) does not match installed application's application-identifier string (ABCDE12345.com.x); rejecting upgrade."), "bundle_conflict");
         assert_eq!(c("installation failed: ApplicationVerificationFailed: The executable was signed with invalid entitlements. (0xe8008016)"), "entitlements_invalid");
         assert_eq!(c("running xcrun devicectl (is Xcode installed?): No such file or directory (os error 2)"), "xcode_missing");
         assert_eq!(c("installing over Wi-Fi (CoreDevice): devicectl device timed out"), "device_timeout");

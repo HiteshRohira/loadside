@@ -1808,6 +1808,64 @@ pub fn launch_agent_plist(bin: &Path) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+async fn install_launch_agent(bin: &Path, plist: &Path, domain: &str, target: &str) -> Result<()> {
+    paths::ensure_dirs()?;
+    // Stop a manually started daemon first.
+    if let Ok(c) = Client::connect_default().await {
+        let _ = c.call("shutdown", json!({})).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    if !bin.exists() {
+        bail!("[missing_binary] {} doesn't exist. Reinstall Loadside.", bin.display());
+    }
+    let _ = launchctl(&["bootout", target]);
+    // Undo a `launchctl disable` (doesn't override System Settings → Login Items).
+    let _ = launchctl(&["enable", target]);
+    std::fs::create_dir_all(plist.parent().unwrap())?;
+    std::fs::write(plist, launch_agent_plist(bin)?)?;
+    // bootout is asynchronous; bootstrap right after it often fails
+    // with "Input/output error". Retry for a few seconds.
+    let mut out = launchctl(&["bootstrap", domain, &plist.display().to_string()])?;
+    for _ in 0..10 {
+        if out.status.success() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        out = launchctl(&["bootstrap", domain, &plist.display().to_string()])?;
+    }
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let disabled = launchctl(&["print-disabled", domain])
+            .map(|o| {
+                let t = String::from_utf8_lossy(&o.stdout).to_string();
+                t.lines().any(|l| l.contains(paths::LAUNCH_AGENT_LABEL) && (l.contains("disabled") || l.contains("true")))
+            })
+            .unwrap_or(false);
+        if disabled || err.contains("Operation not permitted") || err.contains("not permitted") {
+            bail!(
+                "[login_item_disabled] macOS blocked the background service. Open System Settings → General → Login Items & Extensions and allow \"loadsided\" (Allow in the Background), then try again. ({err})"
+            );
+        }
+        bail!("[bootstrap_failed] launchctl bootstrap failed: {err}");
+    }
+    // Make sure it actually came up.
+    let mut up = false;
+    for _ in 0..25 {
+        if Client::connect_default().await.is_ok() {
+            up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    if !up {
+        bail!(
+            "[not_responding] The background service was registered but isn't answering. See {}",
+            paths::log_dir().join("loadsided.log").display()
+        );
+    }
+    Ok(())
+}
+
 async fn daemon_cmd(cmd: &DaemonCmd, json_out: bool) -> Result<()> {
     let target = format!("gui/{}/{}", uid(), paths::LAUNCH_AGENT_LABEL);
     let domain = format!("gui/{}", uid());
@@ -1818,60 +1876,7 @@ async fn daemon_cmd(cmd: &DaemonCmd, json_out: bool) -> Result<()> {
                 Some(b) => std::fs::canonicalize(b).map_err(|e| anyhow::anyhow!("[missing_binary] {} doesn't exist ({e}). Reinstall Loadside.", b.display()))?,
                 None => sibling_daemon()?,
             };
-            paths::ensure_dirs()?;
-            // Stop a manually started daemon first.
-            if let Ok(c) = Client::connect_default().await {
-                let _ = c.call("shutdown", json!({})).await;
-                tokio::time::sleep(Duration::from_millis(300)).await;
-            }
-            if !bin.exists() {
-                bail!("[missing_binary] {} doesn't exist. Reinstall Loadside.", bin.display());
-            }
-            let _ = launchctl(&["bootout", &target]);
-            // Undo a `launchctl disable` (doesn't override System Settings → Login Items).
-            let _ = launchctl(&["enable", &target]);
-            std::fs::create_dir_all(plist.parent().unwrap())?;
-            std::fs::write(&plist, launch_agent_plist(&bin)?)?;
-            // bootout is asynchronous; bootstrap right after it often fails
-            // with "Input/output error". Retry for a few seconds.
-            let mut out = launchctl(&["bootstrap", &domain, &plist.display().to_string()])?;
-            for _ in 0..10 {
-                if out.status.success() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                out = launchctl(&["bootstrap", &domain, &plist.display().to_string()])?;
-            }
-            if !out.status.success() {
-                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                let disabled = launchctl(&["print-disabled", &domain])
-                    .map(|o| {
-                        let t = String::from_utf8_lossy(&o.stdout).to_string();
-                        t.lines().any(|l| l.contains(paths::LAUNCH_AGENT_LABEL) && (l.contains("disabled") || l.contains("true")))
-                    })
-                    .unwrap_or(false);
-                if disabled || err.contains("Operation not permitted") || err.contains("not permitted") {
-                    bail!(
-                        "[login_item_disabled] macOS blocked the background service. Open System Settings → General → Login Items & Extensions and allow \"loadsided\" (Allow in the Background), then try again. ({err})"
-                    );
-                }
-                bail!("[bootstrap_failed] launchctl bootstrap failed: {err}");
-            }
-            // Make sure it actually came up.
-            let mut up = false;
-            for _ in 0..25 {
-                if Client::connect_default().await.is_ok() {
-                    up = true;
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-            if !up {
-                bail!(
-                    "[not_responding] The background service was registered but isn't answering. See {}",
-                    paths::log_dir().join("loadsided.log").display()
-                );
-            }
+            install_launch_agent(&bin, &plist, &domain, &target).await?;
             done(json_out, &format!("✓ loadsided will run at login ({})", bin.display()), json!({ "bin": bin.display().to_string() }));
         }
         DaemonCmd::Uninstall => {
@@ -1918,6 +1923,17 @@ async fn daemon_cmd(cmd: &DaemonCmd, json_out: bool) -> Result<()> {
             }
         }
         DaemonCmd::Restart => {
+            // Reinstall the LaunchAgent if its plist is outdated (for example
+            // upgrading from a release before AssociatedBundleIdentifiers).
+            if plist.exists()
+                && let Ok(bin) = sibling_daemon()
+                && let Ok(expected) = launch_agent_plist(&bin)
+                && std::fs::read(&plist).ok().as_deref() != Some(expected.as_slice())
+            {
+                install_launch_agent(&bin, &plist, &domain, &target).await?;
+                done(json_out, "✓ restarted (updated background service configuration)", json!({ "running": true, "reinstalled": true }));
+                return Ok(());
+            }
             if let Ok(c) = Client::connect_default().await {
                 let _ = c.call("shutdown", json!({})).await;
                 tokio::time::sleep(Duration::from_millis(500)).await;
@@ -2009,10 +2025,10 @@ mod tests {
 
     #[test]
     fn a_deleted_app_isnt_reported_as_auto_refresh_off() {
-        let mut r = loadside_core::budget::Renewal { app_id: "a1".into(), name: "Nuvio".into(), reregister: vec!["com.x".into()], ..Default::default() };
-        assert_eq!(renewal_line(&r), "a1  Nuvio: auto-refresh off, registers 1 App ID again (com.x)");
+        let mut r = loadside_core::budget::Renewal { app_id: "a1".into(), name: "SampleApp".into(), reregister: vec!["com.x".into()], ..Default::default() };
+        assert_eq!(renewal_line(&r), "a1  SampleApp: auto-refresh off, registers 1 App ID again (com.x)");
         r.on_device = Some(false);
-        assert_eq!(renewal_line(&r), "a1  Nuvio: not on the device; `loadside refresh a1 --reinstall` puts it back and registers 1 App ID again (com.x)");
+        assert_eq!(renewal_line(&r), "a1  SampleApp: not on the device; `loadside refresh a1 --reinstall` puts it back and registers 1 App ID again (com.x)");
     }
 
     #[test]

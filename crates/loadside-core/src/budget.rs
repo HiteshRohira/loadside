@@ -156,27 +156,27 @@ mod tests {
     #[test]
     fn a_refresh_after_the_app_ids_expire_registers_them_again() {
         let now = 1_000 * DAY;
-        let mut apps = vec![rec("nuvio", "com.nuvio.media.TEAM", now + 5 * DAY), rec("outpost", "com.x.outpost", now + 7 * DAY)];
+        let mut apps = vec![rec("alpha", "com.example.alpha.TEAM", now + 5 * DAY), rec("beta", "com.example.beta", now + 7 * DAY)];
         let list = AppIdList {
             app_ids: vec![
-                summary("com.nuvio.media.TEAM", now + DAY),
-                summary("com.nuvio.media.TEAM.Widget", now + DAY),
-                summary("com.x.outpost", now + 6 * DAY),
-                summary("com.x.outpost.share", now + 6 * DAY),
+                summary("com.example.alpha.TEAM", now + DAY),
+                summary("com.example.alpha.TEAM.Widget", now + DAY),
+                summary("com.example.beta", now + 6 * DAY),
+                summary("com.example.beta.share", now + 6 * DAY),
             ],
             max_quantity: Some(10),
             available_quantity: Some(5),
         };
         assert!(sync_records(&mut apps, &list));
         assert_eq!(apps[0].app_ids.len(), 2);
-        assert_eq!(apps[0].app_ids[0].identifier, "com.nuvio.media.TEAM");
+        assert_eq!(apps[0].app_ids[0].identifier, "com.example.alpha.TEAM");
         assert_eq!(apps[1].app_ids.len(), 2);
 
         let r = renewals(&apps, true, 72, now);
-        // Nuvio refreshes in 2 days; its App IDs are gone after 1.
+        // Alpha refreshes in 2 days; its App IDs are gone after 1.
         assert_eq!(r[0].next_refresh_at, Some(now + 2 * DAY));
         assert_eq!(r[0].reregister.len(), 2);
-        // Outpost refreshes in 4 days and its App IDs last 6: reused.
+        // Beta refreshes in 4 days and its App IDs last 6: reused.
         assert_eq!(r[1].next_refresh_at, Some(now + 4 * DAY));
         assert!(r[1].reregister.is_empty());
         assert_eq!(r[1].ids_expire_at, Some(now + 6 * DAY));

@@ -11,10 +11,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="$ROOT/docs/icons/final"
 BROWSER="${BROWSER:-}"
-for b in "/Applications/Helium.app/Contents/MacOS/Helium" "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"; do
+for b in "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" "/Applications/Chromium.app/Contents/MacOS/Chromium"; do
     [ -z "$BROWSER" ] && [ -x "$b" ] && BROWSER="$b"
 done
-[ -n "$BROWSER" ] || { echo "error: needs Helium or Google Chrome to render SVG" >&2; exit 1; }
+[ -n "$BROWSER" ] || { echo "error: set BROWSER or install Google Chrome / Chromium to render SVG" >&2; exit 1; }
 TMP="$(mktemp -d)"
 render() { # svg out.png
     printf '<html><body style="margin:0;background:transparent">%s</body></html>' "$(cat "$1")" > "$TMP/r.html"
@@ -22,7 +22,6 @@ render() { # svg out.png
         --window-size=1024,1024 --screenshot="$2" "file://$TMP/r.html" >/dev/null 2>&1
 }
 render "$SRC/sideglide-layer.svg" "$TMP/layer.png"
-render "$SRC/sideglide.svg" "$SRC/sideglide.png"
 # The .icon canvas is the icon body itself (the system draws the shape).
 python3 -I - "$TMP/layer.png" "$SRC/AppIcon.icon/Assets/panes.png" <<'PY'
 import sys
@@ -37,8 +36,7 @@ cp "$TMP/out/AppIcon.icns" "$ROOT/assets/AppIcon.icns"
 ICTOOL="$(dirname "$(xcrun --find actool)")/../../Applications/Icon Composer.app/Contents/Executables/ictool"
 [ -x "$ICTOOL" ] || ICTOOL="/Applications/Xcode.app/Contents/Applications/Icon Composer.app/Contents/Executables/ictool"
 if [ -x "$ICTOOL" ]; then
-    "$ICTOOL" "$SRC/AppIcon.icon" --export-image --output-file "$ROOT/assets/AppIcon.png" --platform macOS --rendition Default --width 1024 --height 1024 --scale 1 >/dev/null
-    "$ICTOOL" "$SRC/AppIcon.icon" --export-image --output-file "$ROOT/assets/AppIcon-dark.png" --platform macOS --rendition Dark --width 1024 --height 1024 --scale 1 >/dev/null
+    "$ICTOOL" "$SRC/AppIcon.icon" --export-image --output-file "$ROOT/assets/AppIcon.png" --platform macOS --rendition Default --width 512 --height 512 --scale 1 >/dev/null
 fi
 rm -rf "$TMP"
 echo "assets/Assets.car + AppIcon.icns rebuilt"

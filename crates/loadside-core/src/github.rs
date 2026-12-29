@@ -84,7 +84,7 @@ pub fn parse_repo(input: &str) -> Result<String, Failure> {
 
     if !valid_owner(owner) || !valid_repo_name(repo) {
         return Err(Failure::new("invalid_repo", "Enter a GitHub repository URL or owner/repo.")
-            .with_hint("Example: https://github.com/NuvioMedia/NuvioMobile or NuvioMedia/NuvioMobile"));
+            .with_hint("Example: https://github.com/owner/repo or owner/repo"));
     }
 
     Ok(format!("{owner}/{repo}"))
@@ -1187,14 +1187,14 @@ mod tests {
 
     #[test]
     fn parses_repo_variants() {
-        assert_eq!(parse_repo("novio-app/novio").unwrap(), "novio-app/novio");
-        assert_eq!(parse_repo("https://github.com/novio-app/novio").unwrap(), "novio-app/novio");
-        assert_eq!(parse_repo("https://github.com/novio-app/novio.git").unwrap(), "novio-app/novio");
-        assert_eq!(parse_repo("https://github.com/novio-app/novio/releases/tag/v1.0").unwrap(), "novio-app/novio");
-        assert_eq!(parse_repo("https://github.com/novio-app/novio?tab=readme-ov-file#top").unwrap(), "novio-app/novio");
-        assert_eq!(parse_repo("github.com/novio-app/novio?foo=1").unwrap(), "novio-app/novio");
-        assert_eq!(parse_repo("github.com/novio-app/novio/").unwrap(), "novio-app/novio");
-        assert_eq!(parse_repo("git@github.com:novio-app/novio.git").unwrap(), "novio-app/novio");
+        assert_eq!(parse_repo("example-org/sample-app").unwrap(), "example-org/sample-app");
+        assert_eq!(parse_repo("https://github.com/example-org/sample-app").unwrap(), "example-org/sample-app");
+        assert_eq!(parse_repo("https://github.com/example-org/sample-app.git").unwrap(), "example-org/sample-app");
+        assert_eq!(parse_repo("https://github.com/example-org/sample-app/releases/tag/v1.0").unwrap(), "example-org/sample-app");
+        assert_eq!(parse_repo("https://github.com/example-org/sample-app?tab=readme-ov-file#top").unwrap(), "example-org/sample-app");
+        assert_eq!(parse_repo("github.com/example-org/sample-app?foo=1").unwrap(), "example-org/sample-app");
+        assert_eq!(parse_repo("github.com/example-org/sample-app/").unwrap(), "example-org/sample-app");
+        assert_eq!(parse_repo("git@github.com:example-org/sample-app.git").unwrap(), "example-org/sample-app");
 
         assert!(parse_repo("").is_err());
         assert!(parse_repo("justone").is_err());

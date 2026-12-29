@@ -11,12 +11,15 @@
 //!    address, then to each address of this Mac's small private networks.
 //!    The answer carries an `authTag` only a device paired with this Mac can
 //!    compute, so other people's iPhones on the network are ignored.
-//! 2. **Prove it.** Open a lockdown session with this Mac's pair record,
-//!    accept only the certificate stored when the two were paired, and compare
-//!    the UDID.
-//! 3. **Use it.** Talk to the normal lockdown services over TCP, with the
-//!    heartbeat iOS expects from a Wi-Fi host (usbmuxd normally sends it;
-//!    without it iOS closes every service connection).
+//! 2. **Verify it.** Open an initial lockdown session with this Mac's pair
+//!    record, accept only the certificate stored when the two were paired, and
+//!    compare the UDID.
+//! 3. **Use it.** Talk to the normal lockdown services over TLS/TCP via
+//!    `idevice`, with the heartbeat iOS expects from a Wi-Fi host (usbmuxd
+//!    normally sends it; without it iOS closes every service connection). Note:
+//!    `idevice` 0.1.68 does not yet expose a pinned TLS verifier for these
+//!    subsequent service connections, so certificate pinning currently applies
+//!    to the initial `identify()` check only.
 //!
 //! Nothing is announced on the network and nothing about the phone except its
 //! last address is remembered, so there are no stale records to clean up.

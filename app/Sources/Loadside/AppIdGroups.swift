@@ -1,7 +1,7 @@
 import Foundation
 
 /// An app's App ID with the App IDs of its widgets and other extensions, so
-/// "DownloadsWidgetExtension" shows up as Nuvio's Downloads widget instead of
+/// "DownloadsWidgetExtension" shows up as an app's Downloads widget instead of
 /// a mystery entry using up the weekly budget.
 struct AppIdGroup: Identifiable {
     var main: AppIdSummary
@@ -72,7 +72,7 @@ extension Store {
         appIds?.renewals?.first { $0.appId == app.id }
     }
 
-    /// "Nuvio's next refresh (in 3 days) registers 2 App IDs again." for each
+    /// "SampleApp's next refresh (in 3 days) registers 2 App IDs again." for each
     /// tracked app whose App IDs run out before its next refresh. Apps deleted
     /// from the device aren't refreshed.
     var upcomingRenewalNotes: [String] {
